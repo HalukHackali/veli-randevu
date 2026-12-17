@@ -48,6 +48,19 @@
   .arch { display:flex; justify-content:space-between; align-items:center; gap:10px; padding:10px 0; border-bottom:1px solid var(--line); flex-wrap:wrap; }
   .arch:last-child { border:0; }
   .hidden { display:none !important; }
+  #tbl tr[data-id] { cursor:pointer; }
+  #tbl tr[data-id]:hover td { background:#e9f0f8; }
+  .ed { color:#1f6feb; font-size:11px; font-weight:600; }
+  dialog { border:0; border-radius:12px; padding:0; width:min(560px, 94vw); box-shadow:0 10px 40px rgba(0,0,0,.25); }
+  dialog::backdrop { background:rgba(15,25,40,.45); }
+  dialog form { padding:18px; }
+  dialog h2 { margin:0 0 12px; font-size:17px; color:var(--c); }
+  .grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  .grid .full { grid-column:1 / -1; }
+  .grid input, .grid textarea { font:inherit; padding:8px 10px; border:1px solid #b9c4d0; border-radius:7px; width:100%; min-width:0; }
+  .dlgbtns { display:flex; gap:8px; justify-content:flex-end; margin-top:14px; flex-wrap:wrap; }
+  .btn.del { background:#fdecec; color:#8a1c1c; margin-right:auto; }
+  .editbar { background:#eef4ff; border:1px solid #c9dafc; color:#1e3a8a; padding:8px 12px; border-radius:8px; margin-bottom:12px; font-size:13px; }
   .logoprev { height:64px; border:1px solid var(--line); border-radius:8px; padding:4px; background:#fff; }
 </style>
 </head>
@@ -85,9 +98,11 @@
         <button class="btn" id="pdfGuv">Güvenlik PDF</button>
         <button class="btn" id="pdfOgr">Öğretmen PDF</button>
         <button class="btn sec" id="save">Arşive kaydet</button>
+        <button class="btn sec" id="addRow">+ Randevu ekle</button>
       </div>
+      <div class="editbar hidden" id="editbar"></div>
       <div class="tablewrap"><table id="tbl"></table></div>
-      <p class="muted">Turuncu satırlar: veli adı sistemde boş.</p>
+      <p class="muted">Düzenlemek için satıra dokunun. Turuncu satırlar: veli adı boş. Değişiklikler "Arşive kaydet" ile saklanır.</p>
     </div>
   </section>
 
@@ -113,6 +128,32 @@
     </div>
   </section>
 </main>
+
+<dialog id="dlg">
+  <form method="dialog" id="dlgForm">
+    <h2 id="dlgTitle">Randevu</h2>
+    <div class="grid">
+      <label>Tarih <input type="date" name="tarih" required></label>
+      <div class="grid" style="gap:8px">
+        <label>Başlangıç <input type="time" name="bas" required></label>
+        <label>Bitiş <input type="time" name="bit" required></label>
+      </div>
+      <label class="full">Öğretmen <input type="text" name="ogretmen" list="lOgr" required></label>
+      <label>Öğrenci <input type="text" name="ogrenci" required></label>
+      <label>Veli <input type="text" name="veli" placeholder="boş bırakılabilir"></label>
+      <label>Ders <input type="text" name="ders" list="lDers"></label>
+      <label>Görüşme konusu <input type="text" name="konu" list="lKonu"></label>
+      <label class="full">Görüşme yeri <input type="text" name="yer" list="lYer"></label>
+      <label class="full">Not (PDF'lerde görünür) <input type="text" name="not" placeholder="Örn. veli yerine dedesi gelecek"></label>
+    </div>
+    <div class="dlgbtns">
+      <button type="button" class="btn del" id="dlgDel">Sil</button>
+      <button type="button" class="btn sec" id="dlgCancel">Vazgeç</button>
+      <button type="submit" class="btn" value="ok">Kaydet</button>
+    </div>
+  </form>
+</dialog>
+<datalist id="lOgr"></datalist><datalist id="lDers"></datalist><datalist id="lKonu"></datalist><datalist id="lYer"></datalist>
 
 <script src="lib/xlsx.full.min.js"></script>
 <script src="lib/pdfmake.min.js"></script>

@@ -31,6 +31,9 @@ let settings = { okul: '', logo: null };
 let allRows = [];
 let sourceName = '';
 let skipped = 0;
+let nextId = 1;
+let editingArchiveId = null; // arşivden düzenlemeye açılan kaydın kimliği
+let dirty = false;           // kaydedilmemiş değişiklik var mı
 
 /* ---------- Yardımcılar ---------- */
 const pad = (n) => String(n).padStart(2, '0');
@@ -75,6 +78,7 @@ function parseWorkbook(buf) {
     // Durum sütunu varsa yalnızca 1 (onaylı) alınır.
     if (C['Durum'] && String(r[C['Durum']]).trim() !== '' && String(r[C['Durum']]).trim() !== '1') { skipped++; continue; }
     out.push({
+      id: nextId++,
       ogretmen: norm(r[C['Öğretmen']]),
       ders: String(r[C['Ders']] || '').trim(),
       konu: String(r[C['Görüşme Konusu']] || '').trim(),
@@ -114,16 +118,78 @@ function render() {
     `<div class="stat"><b>${ogr}</b>öğretmen</div>` +
     `<div class="stat ${noVeli ? 'warn' : ''}"><b>${noVeli}</b>veli adı boş</div>` +
     (skipped ? `<div class="stat warn"><b>${skipped}</b>onaysız/hatalı satır atlandı</div>` : '');
-  const esc = (s) => String(s).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
   $('tbl').innerHTML =
     '<tr><th>Tarih</th><th>Saat</th><th>Öğretmen</th><th>Öğrenci</th><th>Veli</th><th>Yer</th></tr>' +
     rows.map((r) => {
       const d = new Date(r.bas);
-      return `<tr class="${r.veli ? '' : 'noveli'}"><td>${trDay(d)} ${GUNLER[d.getDay()]}</td><td>${hm(d)}–${hm(new Date(r.bit))}</td>` +
-        `<td>${esc(r.ogretmen)}</td><td>${esc(r.ogrenci)}</td><td>${esc(r.veli || '—')}</td><td>${esc(r.yer)}</td></tr>`;
+      const mark = r.duzenlendi ? ' <span class="ed">düzenlendi</span>' : '';
+      const not = r.not ? `<br><span class="muted">Not: ${esc(r.not)}</span>` : '';
+      return `<tr data-id="${r.id}" class="${r.veli ? '' : 'noveli'}"><td>${trDay(d)} ${GUNLER[d.getDay()]}${mark}</td><td>${hm(d)}–${hm(new Date(r.bit))}</td>` +
+        `<td>${esc(r.ogretmen)}</td><td>${esc(r.ogrenci)}${not}</td><td>${esc(r.veli || '—')}</td><td>${esc(r.yer)}</td></tr>`;
     }).join('');
   ['pdfGuv', 'pdfOgr', 'save'].forEach((id) => ($(id).disabled = !rows.length));
+  $('tbl').querySelectorAll('tr[data-id]').forEach((tr) => (tr.onclick = () => openEditor(+tr.dataset.id)));
+  const bar = $('editbar');
+  const parts = [];
+  if (editingArchiveId) parts.push('Arşivdeki kayıt düzenleniyor.');
+  if (dirty) parts.push('Kaydedilmemiş değişiklik var — "Arşive kaydet" ile saklayın.');
+  bar.textContent = parts.join(' ');
+  bar.classList.toggle('hidden', !parts.length);
 }
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+/* ---------- Düzenleme ---------- */
+let editId = null;
+function fillLists() {
+  const set = (id, key) => {
+    $(id).innerHTML = [...new Set(allRows.map((r) => r[key]).filter(Boolean))].sort(trCmp)
+      .map((v) => `<option value="${esc(v)}">`).join('');
+  };
+  set('lOgr', 'ogretmen'); set('lDers', 'ders'); set('lKonu', 'konu'); set('lYer', 'yer');
+}
+function openEditor(id) {
+  editId = id;
+  const f = $('dlgForm').elements;
+  const r = allRows.find((x) => x.id === id);
+  fillLists();
+  if (r) {
+    const d = new Date(r.bas);
+    f.tarih.value = isoDay(d); f.bas.value = hm(d); f.bit.value = hm(new Date(r.bit));
+    ['ogretmen', 'ogrenci', 'veli', 'ders', 'konu', 'yer', 'not'].forEach((k) => (f[k].value = r[k] || ''));
+  } else {
+    $('dlgForm').reset();
+    f.tarih.value = $('dFrom').value || isoDay(new Date());
+    f.yer.value = 'Görüşme Odası';
+  }
+  $('dlgTitle').textContent = r ? 'Randevuyu düzenle' : 'Yeni randevu';
+  $('dlgDel').classList.toggle('hidden', !r);
+  $('dlg').showModal();
+}
+function sortRows() { allRows.sort((a, b) => a.bas - b.bas || trCmp(a.ogretmen, b.ogretmen)); }
+$('dlgForm').addEventListener('submit', (e) => {
+  const f = e.target.elements;
+  const at = (t) => { const [y, m, d] = f.tarih.value.split('-'); const [h, mi] = t.split(':'); return new Date(+y, m - 1, +d, +h, +mi).getTime(); };
+  const bas = at(f.bas.value), bit = at(f.bit.value);
+  if (bit <= bas) { e.preventDefault(); alert('Bitiş saati başlangıçtan sonra olmalı.'); return; }
+  const data = { bas, bit, duzenlendi: true };
+  ['ogretmen', 'ogrenci', 'veli'].forEach((k) => (data[k] = norm(f[k].value)));
+  ['ders', 'konu', 'yer', 'not'].forEach((k) => (data[k] = f[k].value.trim()));
+  const r = allRows.find((x) => x.id === editId);
+  if (r) Object.assign(r, data); else allRows.push({ id: nextId++, ...data });
+  sortRows();
+  // Yeni tarih filtre dışında kalıyorsa aralığı genişlet ki satır kaybolmasın.
+  if (f.tarih.value < $('dFrom').value) $('dFrom').value = f.tarih.value;
+  if (f.tarih.value > $('dTo').value) $('dTo').value = f.tarih.value;
+  dirty = true; render();
+});
+$('dlgCancel').onclick = () => $('dlg').close();
+$('dlgDel').onclick = () => {
+  const r = allRows.find((x) => x.id === editId);
+  if (!r || !confirm(`${r.ogrenci} — ${r.ogretmen} randevusu silinsin mi?`)) return;
+  allRows = allRows.filter((x) => x.id !== editId);
+  dirty = true; $('dlg').close(); render();
+};
+window.addEventListener('beforeunload', (e) => { if (dirty) { e.preventDefault(); e.returnValue = ''; } });
 
 /* ---------- PDF ---------- */
 const COLOR = '#1f3a5f', WARN = '#fff1dc', HEAD = '#e8eef5';
@@ -191,7 +257,7 @@ function guvenlikDoc(rows) {
       body.push([
         { text: i + 1, fillColor: fill, color: '#666' },
         { text: `${hm(new Date(r.bas))}–${hm(new Date(r.bit))}`, bold: true, fillColor: fill, noWrap: true },
-        { text: r.veli || '(belirtilmemiş)', italics: !r.veli, color: r.veli ? '#000' : '#8a4b00', fillColor: fill },
+        { stack: [{ text: r.veli || '(belirtilmemiş)', italics: !r.veli, color: r.veli ? '#000' : '#8a4b00' }, ...(r.not ? [{ text: 'Not: ' + r.not, fontSize: 7.5, color: '#1e3a8a', margin: [0, 1, 0, 0] }] : [])], fillColor: fill },
         { text: r.ogrenci, fillColor: fill },
         { text: r.ogretmen, fillColor: fill },
         { text: r.yer, bold: yerFarkli, fillColor: fill },
@@ -254,7 +320,7 @@ function ogretmenDoc(rows) {
         { text: `${hm(d)}–${hm(new Date(r.bit))}`, bold: true, noWrap: true },
         r.ogrenci,
         { text: r.veli || '—', color: r.veli ? '#000' : '#999' },
-        { text: r.konu, fontSize: 8.5 },
+        { stack: [{ text: r.konu, fontSize: 8.5 }, ...(r.not ? [{ text: 'Not: ' + r.not, fontSize: 7.5, color: '#1e3a8a' }] : [])] },
         { text: r.yer, fontSize: 8.5 },
       ]);
     });
@@ -309,7 +375,12 @@ async function saveArchive() {
   const rows = filtered();
   if (!rows.length) return;
   const id = `${isoDay(new Date(rows[0].bas))}_${isoDay(new Date(rows[rows.length - 1].bas))}`;
-  await tx('arsiv', 'readwrite', (s) => s.put({ id, range: rangeText(rows), rows, source: sourceName, created: Date.now() }));
+  await tx('arsiv', 'readwrite', (s) => {
+    // Düzenleme tarih aralığını değiştirdiyse eski kaydı kaldır, yinelenmesin.
+    if (editingArchiveId && editingArchiveId !== id) s.delete(editingArchiveId);
+    return s.put({ id, range: rangeText(rows), rows, source: sourceName, created: Date.now() });
+  });
+  editingArchiveId = id; dirty = false; render();
   flash('msg', `Arşive kaydedildi: ${rangeText(rows)} (${rows.length} randevu). Aynı aralık tekrar kaydedilirse güncellenir.`);
 }
 async function renderArchive() {
@@ -327,6 +398,17 @@ async function renderArchive() {
     const mk = (t, cls, fn) => { const b = document.createElement('button'); b.className = 'btn sm ' + cls; b.textContent = t; b.onclick = fn; btns.appendChild(b); };
     mk('Güvenlik PDF', '', () => makePdf('Guvenlik', it.rows));
     mk('Öğretmen PDF', '', () => makePdf('Ogretmen', it.rows));
+    mk('Düzenle', 'sec', () => {
+      if (dirty && !confirm('Kaydedilmemiş değişiklikler kaybolacak. Devam edilsin mi?')) return;
+      allRows = it.rows.map((r) => ({ ...r, id: nextId++ }));
+      sourceName = it.source; skipped = 0; editingArchiveId = it.id; dirty = false;
+      $('dFrom').value = isoDay(new Date(allRows[0].bas));
+      $('dTo').value = isoDay(new Date(allRows[allRows.length - 1].bas));
+      $('work').classList.remove('hidden');
+      flash('msg', `Arşivden açıldı: ${it.range}. Satıra dokunarak düzenleyin, sonra "Arşive kaydet".`);
+      document.querySelector('nav button[data-tab=yeni]').click();
+      render();
+    });
     mk('Sil', 'sec', async () => {
       if (!confirm(it.range + ' arşivden silinsin mi?')) return;
       await tx('arsiv', 'readwrite', (s) => s.delete(it.id)); renderArchive();
@@ -364,7 +446,9 @@ function flash(id, text, err) {
   const m = $(id); m.textContent = text; m.classList.toggle('err', !!err); m.style.display = 'block';
 }
 async function loadFile(f) {
+  if (dirty && !confirm('Kaydedilmemiş değişiklikler kaybolacak. Devam edilsin mi?')) return;
   try {
+    editingArchiveId = null; dirty = false;
     sourceName = f.name;
     allRows = parseWorkbook(await f.arrayBuffer());
     if (!allRows.length) throw new Error('Onaylı randevu bulunamadı.');
@@ -398,6 +482,7 @@ $('allDates').onclick = () => {
 $('pdfGuv').onclick = () => makePdf('Guvenlik', filtered());
 $('pdfOgr').onclick = () => makePdf('Ogretmen', filtered());
 $('save').onclick = saveArchive;
+$('addRow').onclick = () => openEditor(null);
 
 let pendingLogo;
 $('sLogo').onchange = async (e) => {
