@@ -122,7 +122,8 @@ function render() {
     '<tr><th>Tarih</th><th>Saat</th><th>Öğretmen</th><th>Öğrenci</th><th>Veli</th><th>Yer</th></tr>' +
     rows.map((r) => {
       const d = new Date(r.bas);
-      const mark = r.duzenlendi ? ' <span class="ed">düzenlendi</span>' : '';
+      const mark = (r.onceki ? ' <span class="ed" style="color:#6b7280">önceki listeden</span>' : '') +
+        (r.duzenlendi ? ' <span class="ed">düzenlendi</span>' : '');
       const not = r.not ? `<br><span class="muted">Not: ${esc(r.not)}</span>` : '';
       return `<tr data-id="${r.id}" class="${r.veli ? '' : 'noveli'}"><td>${trDay(d)} ${GUNLER[d.getDay()]}${mark}</td><td>${hm(d)}–${hm(new Date(r.bit))}</td>` +
         `<td>${esc(r.ogretmen)}</td><td>${esc(r.ogrenci)}${not}</td><td>${esc(r.veli || '—')}</td><td>${esc(r.yer)}</td></tr>`;
@@ -175,8 +176,8 @@ $('dlgForm').addEventListener('submit', (e) => {
   ['ogretmen', 'ogrenci', 'veli'].forEach((k) => (data[k] = norm(f[k].value)));
   ['ders', 'konu', 'yer', 'not'].forEach((k) => (data[k] = f[k].value.trim()));
   const r = allRows.find((x) => x.id === editId);
-  if (r) Object.assign(r, data); else allRows.push({ id: nextId++, ...data });
-  sortRows();
+  if (r) { const old = rowKey(r); Object.assign(r, data); if (rowKey(r) !== old) forget(old); } else allRows.push({ id: nextId++, ...data });
+  sortRows(); rememberLast();
   // Yeni tarih filtre dışında kalıyorsa aralığı genişlet ki satır kaybolmasın.
   if (f.tarih.value < $('dFrom').value) $('dFrom').value = f.tarih.value;
   if (f.tarih.value > $('dTo').value) $('dTo').value = f.tarih.value;
@@ -187,6 +188,7 @@ $('dlgDel').onclick = () => {
   const r = allRows.find((x) => x.id === editId);
   if (!r || !confirm(`${r.ogrenci} — ${r.ogretmen} randevusu silinsin mi?`)) return;
   allRows = allRows.filter((x) => x.id !== editId);
+  forget(rowKey(r)); rememberLast();
   dirty = true; $('dlg').close(); render();
 };
 window.addEventListener('beforeunload', (e) => { if (dirty) { e.preventDefault(); e.returnValue = ''; } });
@@ -211,14 +213,7 @@ function header(title, rows) {
   ];
 }
 function footer(cur, total) {
-  const now = new Date();
-  return {
-    columns: [
-      { text: `Oluşturma: ${trDay(now)} ${hm(now)}  ·  Kaynak: okulrandevu.meb.gov.tr`, fontSize: 7, color: '#777' },
-      { text: `Sayfa ${cur} / ${total}`, alignment: 'right', fontSize: 7, color: '#777' },
-    ],
-    margin: [30, 8, 30, 0],
-  };
+  return { text: `Sayfa ${cur} / ${total}`, alignment: 'right', fontSize: 7, color: '#777', margin: [30, 8, 30, 0] };
 }
 function byDay(rows) {
   const m = new Map();
@@ -237,12 +232,10 @@ const tableLayout = {
 
 function guvenlikDoc(rows) {
   const content = [];
-  const noVeli = rows.filter((r) => !r.veli).length;
   content.push({
     text: [
       { text: `${rows.length} randevu`, bold: true }, '  ·  ',
       `${new Set(rows.map((r) => r.ogretmen)).size} öğretmen`,
-      noVeli ? { text: `  ·  ${noVeli} randevuda veli adı belirtilmemiş (sarı) — gelen kişinin kimliğini öğrenci adıyla eşleştirin.`, color: '#8a4b00' } : '',
     ], fontSize: 9, margin: [0, 0, 0, 8],
   });
   let first = true;
@@ -275,12 +268,6 @@ function guvenlikDoc(rows) {
     });
     first = false;
   }
-  content.push({
-    columns: [
-      { text: 'Teslim eden (İdare): ______________________', fontSize: 9 },
-      { text: 'Teslim alan (Güvenlik): ______________________', fontSize: 9, alignment: 'right' },
-    ], margin: [0, 24, 0, 0], unbreakable: true,
-  });
   return {
     pageSize: 'A4', pageOrientation: 'landscape', pageMargins: [30, 30, 30, 34],
     defaultStyle: { font: 'Roboto', fontSize: 9 },
@@ -445,17 +432,51 @@ function readLogo(file) {
 function flash(id, text, err) {
   const m = $(id); m.textContent = text; m.classList.toggle('err', !!err); m.style.display = 'block';
 }
+/* Önceki listelerden (arşiv + son açılan liste) tarihi geçmemiş randevuları toplar. */
+const rowKey = (r) => `${r.ogretmen}|${r.ogrenci}|${r.bas}`;
+async function carryOver(newRows) {
+  const today = isoDay(new Date());
+  const archived = (await tx('arsiv', 'readonly', (s) => s.getAll())) || [];
+  const last = (await kvGet('son')) || [];
+  const seen = new Set([...newRows.map(rowKey), ...((await kvGet('silinen')) || [])]);
+  const out = [];
+  for (const r of [...last, ...archived.flatMap((a) => a.rows)]) {
+    if (isoDay(new Date(r.bas)) < today) continue; // tarihi geçmiş: alma
+    const k = rowKey(r);
+    if (seen.has(k)) continue;                      // yeni dosyada zaten var / tekrar
+    seen.add(k);
+    out.push({ ...r, id: nextId++, onceki: true });
+  }
+  return out;
+}
+// Silinen ya da tarihi/öğretmeni değiştirilen randevuların eski hali bir daha taşınmasın.
+async function forget(key) {
+  const set = new Set((await kvGet('silinen')) || []);
+  set.add(key); await kvSet('silinen', [...set]);
+}
+const rememberLast = () => kvSet('son', allRows.map(({ id, ...r }) => r));
+
 async function loadFile(f) {
   if (dirty && !confirm('Kaydedilmemiş değişiklikler kaybolacak. Devam edilsin mi?')) return;
   try {
     editingArchiveId = null; dirty = false;
     sourceName = f.name;
-    allRows = parseWorkbook(await f.arrayBuffer());
+    const fresh = parseWorkbook(await f.arrayBuffer()).map((r) => ({ ...r, onceki: false }));
+    const carried = await carryOver(fresh);
+    allRows = [...fresh, ...carried];
+    sortRows();
     if (!allRows.length) throw new Error('Onaylı randevu bulunamadı.');
-    $('dFrom').value = isoDay(new Date(allRows[0].bas));
-    $('dTo').value = isoDay(new Date(allRows[allRows.length - 1].bas));
+    // Tarihi geçmiş randevular varsayılan olarak listeye/PDF'e girmez ("Tümü" ile görülebilir).
+    const today = isoDay(new Date());
+    const last = isoDay(new Date(allRows[allRows.length - 1].bas));
+    $('dFrom').value = last < today ? isoDay(new Date(allRows[0].bas)) : today;
+    $('dTo').value = last;
     $('work').classList.remove('hidden');
-    flash('msg', `${f.name}: ${allRows.length} onaylı randevu okundu.`);
+    const past = fresh.filter((r) => isoDay(new Date(r.bas)) < today).length;
+    flash('msg', `${f.name}: ${fresh.length} onaylı randevu okundu` +
+      (carried.length ? `, önceki listelerden tarihi geçmemiş ${carried.length} randevu eklendi` : '') +
+      (past && last >= today ? `. Tarihi geçmiş ${past} randevu listeye alınmadı` : '') + '.');
+    await rememberLast();
     render();
   } catch (e) {
     $('work').classList.add('hidden');
@@ -470,7 +491,10 @@ document.querySelectorAll('nav button').forEach((b) => (b.onclick = () => {
 }));
 const drop = $('drop');
 drop.onclick = () => $('file').click();
-$('file').onchange = (e) => e.target.files[0] && loadFile(e.target.files[0]);
+$('file').onchange = async (e) => {
+  if (e.target.files[0]) await loadFile(e.target.files[0]);
+  e.target.value = ''; // aynı dosya tekrar seçilebilsin
+};
 drop.ondragover = (e) => { e.preventDefault(); drop.classList.add('over'); };
 drop.ondragleave = () => drop.classList.remove('over');
 drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove('over'); e.dataTransfer.files[0] && loadFile(e.dataTransfer.files[0]); };
