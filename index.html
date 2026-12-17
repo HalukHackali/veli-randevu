@@ -60,7 +60,6 @@
   .grid input, .grid textarea { font:inherit; padding:8px 10px; border:1px solid #b9c4d0; border-radius:7px; width:100%; min-width:0; }
   .dlgbtns { display:flex; gap:8px; justify-content:flex-end; margin-top:14px; flex-wrap:wrap; }
   .btn.del { background:#fdecec; color:#8a1c1c; margin-right:auto; }
-  .editbar { background:#eef4ff; border:1px solid #c9dafc; color:#1e3a8a; padding:8px 12px; border-radius:8px; margin-bottom:12px; font-size:13px; }
   .logoprev { height:64px; border:1px solid var(--line); border-radius:8px; padding:4px; background:#fff; }
 </style>
 </head>
@@ -97,21 +96,25 @@
       <div class="row" style="margin-bottom:12px">
         <button class="btn" id="pdfGuv">Güvenlik PDF</button>
         <button class="btn" id="pdfOgr">Öğretmen PDF</button>
-        <button class="btn sec" id="save">Arşive kaydet</button>
         <button class="btn sec" id="addRow">+ Randevu ekle</button>
       </div>
-      <div class="editbar hidden" id="editbar"></div>
       <div class="tablewrap"><table id="tbl"></table></div>
-      <p class="muted">Düzenlemek için satıra dokunun. Turuncu satırlar: veli adı boş. Değişiklikler "Arşive kaydet" ile saklanır.</p>
+      <p class="muted">Düzenlemek için satıra dokunun. Turuncu satırlar: veli adı boş. Tüm randevular ve değişiklikler otomatik olarak arşive kaydedilir.</p>
     </div>
   </section>
 
   <!-- ARŞİV -->
   <section id="tab-arsiv" class="hidden">
     <div class="card">
-      <div id="archList" class="muted">Arşiv boş.</div>
+      <div class="row" style="margin-bottom:10px">
+        <label style="flex:1">Ara (öğrenci, veli, öğretmen) <input type="text" id="archSearch" placeholder="Örn. KUMSAL"></label>
+        <button class="btn sec" id="backup">Yedeği indir (Excel)</button>
+      </div>
+      <p class="muted" id="archInfo"></p>
+      <div id="archList"></div>
     </div>
-    <p class="muted">Arşiv yalnızca bu cihazda tutulur. iPhone'da güvence için üretilen PDF'leri ayrıca Dosyalar / iCloud Drive'a kaydedin.</p>
+    <p class="muted">Arşiv yalnızca bu cihazda tutulur; cihazlar arasında paylaşılmaz. Ayda bir "Yedeği indir" ile Excel yedeği alıp iCloud Drive'a kaydedin.
+    Yedeği geri yüklemek için "Yeni Liste" sekmesinde bu Excel dosyasını seçmeniz yeterli.</p>
   </section>
 
   <!-- AYARLAR -->

@@ -1,15 +1,29 @@
 'use strict';
-/* Veli Randevu Listesi — tüm işlem cihaz içinde; ağa veri gönderilmez. */
+/* Veli Randevu Listesi — tüm işlem cihaz içinde; ağa veri gönderilmez.
+   Her randevu otomatik olarak cihazdaki arşive (IndexedDB "randevular") yazılır. */
 
 const GUNLER = ['Pazar', 'Pazartesi', 'Salı', 'Çarşamba', 'Perşembe', 'Cuma', 'Cumartesi'];
+const AYLAR = ['Ocak', 'Şubat', 'Mart', 'Nisan', 'Mayıs', 'Haziran', 'Temmuz', 'Ağustos', 'Eylül', 'Ekim', 'Kasım', 'Aralık'];
 const $ = (id) => document.getElementById(id);
 
 /* ---------- Depolama (IndexedDB) ---------- */
+const rowKey = (r) => `${r.ogretmen}|${r.ogrenci}|${r.bas}`;
 const db = new Promise((res, rej) => {
-  const r = indexedDB.open('veli-randevu', 1);
-  r.onupgradeneeded = () => {
-    r.result.createObjectStore('kv');
-    r.result.createObjectStore('arsiv', { keyPath: 'id' });
+  const r = indexedDB.open('veli-randevu', 2);
+  r.onupgradeneeded = (e) => {
+    const d = r.result;
+    if (e.oldVersion < 1) { d.createObjectStore('kv'); d.createObjectStore('arsiv', { keyPath: 'id' }); }
+    if (e.oldVersion < 2) {
+      // Sürüm 2: randevu bazlı otomatik arşiv. Eski elle kaydedilmiş listeler buraya taşınır.
+      const store = d.createObjectStore('randevular', { keyPath: 'key' });
+      const t = r.transaction;
+      const put = (row) => { const { id, onceki, ...x } = row; x.key = rowKey(x); store.put(x); };
+      t.objectStore('arsiv').openCursor().onsuccess = (ev) => {
+        const c = ev.target.result;
+        if (c) { (c.value.rows || []).forEach(put); c.continue(); }
+      };
+      t.objectStore('kv').get('son').onsuccess = (ev) => (ev.target.result || []).forEach(put);
+    }
   };
   r.onsuccess = () => res(r.result);
   r.onerror = () => rej(r.error);
@@ -25,15 +39,20 @@ async function tx(store, mode, fn) {
 }
 const kvGet = (k) => tx('kv', 'readonly', (s) => s.get(k));
 const kvSet = (k, v) => tx('kv', 'readwrite', (s) => s.put(v, k));
+const strip = ({ id, ...r }) => ({ ...r, key: rowKey(r) });
+const putRows = (rows) => tx('randevular', 'readwrite', (s) => rows.forEach((r) => s.put(strip(r))));
+const delRow = (key) => tx('randevular', 'readwrite', (s) => s.delete(key));
+// Silinen randevu aynı MEB dosyası tekrar yüklenince geri gelmesin.
+async function forget(key) {
+  const set = new Set((await kvGet('silinen')) || []);
+  set.add(key); await kvSet('silinen', [...set]);
+}
 
 /* ---------- Durum ---------- */
 let settings = { okul: '', logo: null };
-let allRows = [];
-let sourceName = '';
+let allRows = [];   // arşivdeki tüm randevular (bellekte)
 let skipped = 0;
 let nextId = 1;
-let editingArchiveId = null; // arşivden düzenlemeye açılan kaydın kimliği
-let dirty = false;           // kaydedilmemiş değişiklik var mı
 
 /* ---------- Yardımcılar ---------- */
 const pad = (n) => String(n).padStart(2, '0');
@@ -56,7 +75,7 @@ function toDate(v) {
 }
 const norm = (s) => String(s || '').toLocaleUpperCase('tr').replace(/\s+/g, ' ').trim();
 
-/* ---------- Excel okuma ---------- */
+/* ---------- Excel okuma (MEB çıktısı veya bu uygulamanın yedeği) ---------- */
 function parseWorkbook(buf) {
   const wb = XLSX.read(buf, { type: 'array', cellDates: true });
   const ws = wb.Sheets[wb.SheetNames[0]];
@@ -68,7 +87,7 @@ function parseWorkbook(buf) {
   const miss = need.filter((n) => !col(n));
   if (miss.length) throw new Error('Beklenen sütun(lar) yok: ' + miss.join(', ') + '. MEB Excel çıktısı olduğundan emin olun.');
   const C = {};
-  ['Hafta', 'Öğretmen', 'Ders', 'Görüşme Konusu', 'Görüşme Yeri', 'Öğrenci', 'Veli', 'Başlangıç', 'Bitiş', 'Durum', 'Açıklama']
+  ['Öğretmen', 'Ders', 'Görüşme Konusu', 'Görüşme Yeri', 'Öğrenci', 'Veli', 'Başlangıç', 'Bitiş', 'Durum', 'Not', 'Düzenlendi']
     .forEach((n) => (C[n] = col(n)));
   const out = [];
   skipped = 0;
@@ -77,7 +96,7 @@ function parseWorkbook(buf) {
     if (!bas) { skipped++; continue; }
     // Durum sütunu varsa yalnızca 1 (onaylı) alınır.
     if (C['Durum'] && String(r[C['Durum']]).trim() !== '' && String(r[C['Durum']]).trim() !== '1') { skipped++; continue; }
-    out.push({
+    const row = {
       id: nextId++,
       ogretmen: norm(r[C['Öğretmen']]),
       ders: String(r[C['Ders']] || '').trim(),
@@ -87,13 +106,16 @@ function parseWorkbook(buf) {
       veli: norm(r[C['Veli']]),
       bas: bas.getTime(),
       bit: (toDate(r[C['Bitiş']]) || new Date(bas.getTime() + 20 * 6e4)).getTime(),
-    });
+    };
+    if (C['Not'] && String(r[C['Not']]).trim()) row.not = String(r[C['Not']]).trim();
+    if (C['Düzenlendi'] && norm(r[C['Düzenlendi']]) === 'EVET') row.duzenlendi = true;
+    out.push(row);
   }
-  out.sort((a, b) => a.bas - b.bas || trCmp(a.ogretmen, b.ogretmen));
   return out;
 }
 
 /* ---------- Filtre ---------- */
+function sortRows() { allRows.sort((a, b) => a.bas - b.bas || trCmp(a.ogretmen, b.ogretmen)); }
 function filtered() {
   const f = $('dFrom').value, t = $('dTo').value;
   return allRows.filter((r) => {
@@ -106,8 +128,22 @@ function rangeText(rows) {
   const a = new Date(rows[0].bas), b = new Date(rows[rows.length - 1].bas);
   return isoDay(a) === isoDay(b) ? trDay(a) : `${trDay(a)} – ${trDay(b)}`;
 }
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const lastDay = () => (allRows.length ? isoDay(new Date(allRows[allRows.length - 1].bas)) : '');
+// Varsayılan görünüm: bugünden itibaren (gelecek randevu yoksa son haftanın başı).
+function defaultRange() {
+  const today = isoDay(new Date()), last = lastDay();
+  $('dFrom').value = last >= today ? today : weekStart(new Date(allRows[allRows.length - 1].bas));
+  $('dTo').value = last;
+}
+function weekStart(d) {
+  const x = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  x.setDate(x.getDate() - ((x.getDay() + 6) % 7));
+  return isoDay(x);
+}
 
 function render() {
+  $('work').classList.toggle('hidden', !allRows.length);
   const rows = filtered();
   const noVeli = rows.filter((r) => !r.veli).length;
   const ogr = new Set(rows.map((r) => r.ogretmen)).size;
@@ -116,30 +152,22 @@ function render() {
     `<div class="stat"><b>${rows.length}</b>randevu</div>` +
     `<div class="stat"><b>${gun}</b>gün</div>` +
     `<div class="stat"><b>${ogr}</b>öğretmen</div>` +
-    `<div class="stat ${noVeli ? 'warn' : ''}"><b>${noVeli}</b>veli adı boş</div>` +
-    (skipped ? `<div class="stat warn"><b>${skipped}</b>onaysız/hatalı satır atlandı</div>` : '');
+    `<div class="stat ${noVeli ? 'warn' : ''}"><b>${noVeli}</b>veli adı boş</div>`;
   $('tbl').innerHTML =
     '<tr><th>Tarih</th><th>Saat</th><th>Öğretmen</th><th>Öğrenci</th><th>Veli</th><th>Yer</th></tr>' +
     rows.map((r) => {
       const d = new Date(r.bas);
-      const mark = (r.onceki ? ' <span class="ed" style="color:#6b7280">önceki listeden</span>' : '') +
-        (r.duzenlendi ? ' <span class="ed">düzenlendi</span>' : '');
+      const mark = r.duzenlendi ? ' <span class="ed">düzenlendi</span>' : '';
       const not = r.not ? `<br><span class="muted">Not: ${esc(r.not)}</span>` : '';
       return `<tr data-id="${r.id}" class="${r.veli ? '' : 'noveli'}"><td>${trDay(d)} ${GUNLER[d.getDay()]}${mark}</td><td>${hm(d)}–${hm(new Date(r.bit))}</td>` +
         `<td>${esc(r.ogretmen)}</td><td>${esc(r.ogrenci)}${not}</td><td>${esc(r.veli || '—')}</td><td>${esc(r.yer)}</td></tr>`;
-    }).join('');
-  ['pdfGuv', 'pdfOgr', 'save'].forEach((id) => ($(id).disabled = !rows.length));
+    }).join('') +
+    (rows.length ? '' : '<tr><td colspan="6" class="muted">Bu tarih aralığında randevu yok.</td></tr>');
+  ['pdfGuv', 'pdfOgr'].forEach((id) => ($(id).disabled = !rows.length));
   $('tbl').querySelectorAll('tr[data-id]').forEach((tr) => (tr.onclick = () => openEditor(+tr.dataset.id)));
-  const bar = $('editbar');
-  const parts = [];
-  if (editingArchiveId) parts.push('Arşivdeki kayıt düzenleniyor.');
-  if (dirty) parts.push('Kaydedilmemiş değişiklik var — "Arşive kaydet" ile saklayın.');
-  bar.textContent = parts.join(' ');
-  bar.classList.toggle('hidden', !parts.length);
 }
-const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
-/* ---------- Düzenleme ---------- */
+/* ---------- Düzenleme (her değişiklik anında arşive yazılır) ---------- */
 let editId = null;
 function fillLists() {
   const set = (id, key) => {
@@ -166,8 +194,7 @@ function openEditor(id) {
   $('dlgDel').classList.toggle('hidden', !r);
   $('dlg').showModal();
 }
-function sortRows() { allRows.sort((a, b) => a.bas - b.bas || trCmp(a.ogretmen, b.ogretmen)); }
-$('dlgForm').addEventListener('submit', (e) => {
+$('dlgForm').addEventListener('submit', async (e) => {
   const f = e.target.elements;
   const at = (t) => { const [y, m, d] = f.tarih.value.split('-'); const [h, mi] = t.split(':'); return new Date(+y, m - 1, +d, +h, +mi).getTime(); };
   const bas = at(f.bas.value), bit = at(f.bit.value);
@@ -175,23 +202,30 @@ $('dlgForm').addEventListener('submit', (e) => {
   const data = { bas, bit, duzenlendi: true };
   ['ogretmen', 'ogrenci', 'veli'].forEach((k) => (data[k] = norm(f[k].value)));
   ['ders', 'konu', 'yer', 'not'].forEach((k) => (data[k] = f[k].value.trim()));
-  const r = allRows.find((x) => x.id === editId);
-  if (r) { const old = rowKey(r); Object.assign(r, data); if (rowKey(r) !== old) forget(old); } else allRows.push({ id: nextId++, ...data });
-  sortRows(); rememberLast();
+  let r = allRows.find((x) => x.id === editId);
+  if (r) {
+    const old = rowKey(r);
+    Object.assign(r, data);
+    if (rowKey(r) !== old) { await delRow(old); await forget(old); }
+  } else {
+    r = { id: nextId++, ...data };
+    allRows.push(r);
+  }
+  await putRows([r]);
+  sortRows();
   // Yeni tarih filtre dışında kalıyorsa aralığı genişlet ki satır kaybolmasın.
   if (f.tarih.value < $('dFrom').value) $('dFrom').value = f.tarih.value;
   if (f.tarih.value > $('dTo').value) $('dTo').value = f.tarih.value;
-  dirty = true; render();
+  render(); refreshArchive();
 });
 $('dlgCancel').onclick = () => $('dlg').close();
-$('dlgDel').onclick = () => {
+$('dlgDel').onclick = async () => {
   const r = allRows.find((x) => x.id === editId);
-  if (!r || !confirm(`${r.ogrenci} — ${r.ogretmen} randevusu silinsin mi?`)) return;
+  if (!r || !confirm(`${r.ogrenci} — ${r.ogretmen} randevusu arşivden de silinsin mi?`)) return;
   allRows = allRows.filter((x) => x.id !== editId);
-  forget(rowKey(r)); rememberLast();
-  dirty = true; $('dlg').close(); render();
+  await delRow(rowKey(r)); await forget(rowKey(r));
+  $('dlg').close(); render(); refreshArchive();
 };
-window.addEventListener('beforeunload', (e) => { if (dirty) { e.preventDefault(); e.returnValue = ''; } });
 
 /* ---------- PDF ---------- */
 const COLOR = '#1f3a5f', WARN = '#fff1dc', HEAD = '#e8eef5';
@@ -351,60 +385,86 @@ async function makePdf(kind, rows) {
   if (mobile && navigator.canShare && navigator.canShare({ files: [file] })) {
     try { await navigator.share({ files: [file], title: name }); return; } catch (e) { if (e.name === 'AbortError') return; }
   }
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob); a.download = name;
-  document.body.appendChild(a); a.click(); a.remove();
-  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  shareOrDownload(blob, name);
 }
 
-/* ---------- Arşiv ---------- */
-async function saveArchive() {
-  const rows = filtered();
-  if (!rows.length) return;
-  const id = `${isoDay(new Date(rows[0].bas))}_${isoDay(new Date(rows[rows.length - 1].bas))}`;
-  await tx('arsiv', 'readwrite', (s) => {
-    // Düzenleme tarih aralığını değiştirdiyse eski kaydı kaldır, yinelenmesin.
-    if (editingArchiveId && editingArchiveId !== id) s.delete(editingArchiveId);
-    return s.put({ id, range: rangeText(rows), rows, source: sourceName, created: Date.now() });
+/* ---------- Arşiv görünümü ---------- */
+function weeks() {
+  const m = new Map();
+  allRows.forEach((r) => {
+    const k = weekStart(new Date(r.bas));
+    if (!m.has(k)) m.set(k, []);
+    m.get(k).push(r);
   });
-  editingArchiveId = id; dirty = false; render();
-  flash('msg', `Arşive kaydedildi: ${rangeText(rows)} (${rows.length} randevu). Aynı aralık tekrar kaydedilirse güncellenir.`);
+  return [...m.entries()].sort((a, b) => b[0].localeCompare(a[0]));
 }
-async function renderArchive() {
-  const list = (await tx('arsiv', 'readonly', (s) => s.getAll())) || [];
-  list.sort((a, b) => b.id.localeCompare(a.id));
+function weekTitle(startIso) {
+  const [y, mo, d] = startIso.split('-').map(Number);
+  const a = new Date(y, mo - 1, d), b = new Date(y, mo - 1, d + 6);
+  return a.getMonth() === b.getMonth()
+    ? `${a.getDate()}–${b.getDate()} ${AYLAR[b.getMonth()]} ${b.getFullYear()}`
+    : `${a.getDate()} ${AYLAR[a.getMonth()]} – ${b.getDate()} ${AYLAR[b.getMonth()]} ${b.getFullYear()}`;
+}
+function refreshArchive() { if (!$('tab-arsiv').classList.contains('hidden')) renderArchive(); }
+function renderArchive() {
   const el = $('archList');
-  if (!list.length) { el.textContent = 'Arşiv boş.'; return; }
+  $('archInfo').textContent = allRows.length
+    ? `Arşivde toplam ${allRows.length} randevu (${rangeText(allRows)}).` : '';
+  const q = norm($('archSearch').value);
+  if (!allRows.length) { el.innerHTML = '<span class="muted">Arşiv boş. Excel yüklediğinizde randevular otomatik olarak buraya kaydedilir.</span>'; return; }
   el.innerHTML = '';
-  for (const it of list) {
+  if (q) {
+    const hits = allRows.filter((r) => [r.ogrenci, r.veli, r.ogretmen].some((v) => v && v.includes(q))).reverse();
+    el.innerHTML = hits.length
+      ? `<div class="tablewrap"><table><tr><th>Tarih</th><th>Saat</th><th>Öğretmen</th><th>Öğrenci</th><th>Veli</th></tr>` +
+        hits.map((r) => { const d = new Date(r.bas); return `<tr data-id="${r.id}" style="cursor:pointer"><td>${trDay(d)} ${GUNLER[d.getDay()]}</td><td>${hm(d)}</td><td>${esc(r.ogretmen)}</td><td>${esc(r.ogrenci)}</td><td>${esc(r.veli || '—')}</td></tr>`; }).join('') +
+        '</table></div>'
+      : '<span class="muted">Eşleşen randevu yok.</span>';
+    el.querySelectorAll('tr[data-id]').forEach((tr) => (tr.onclick = () => openEditor(+tr.dataset.id)));
+    return;
+  }
+  const today = weekStart(new Date());
+  for (const [start, rows] of weeks()) {
     const div = document.createElement('div');
     div.className = 'arch';
-    div.innerHTML = `<div><b>${it.range}</b><br><span class="muted">${it.rows.length} randevu · kaydedildi ${trDay(new Date(it.created))}</span></div>`;
+    const tag = start === today ? ' <span class="ed">bu hafta</span>' : start > today ? ' <span class="ed">ileri tarihli</span>' : '';
+    div.innerHTML = `<div><b>${weekTitle(start)}</b>${tag}<br><span class="muted">${rows.length} randevu · ${new Set(rows.map((r) => r.ogretmen)).size} öğretmen</span></div>`;
     const btns = document.createElement('div');
     btns.className = 'row';
     const mk = (t, cls, fn) => { const b = document.createElement('button'); b.className = 'btn sm ' + cls; b.textContent = t; b.onclick = fn; btns.appendChild(b); };
-    mk('Güvenlik PDF', '', () => makePdf('Guvenlik', it.rows));
-    mk('Öğretmen PDF', '', () => makePdf('Ogretmen', it.rows));
-    mk('Düzenle', 'sec', () => {
-      if (dirty && !confirm('Kaydedilmemiş değişiklikler kaybolacak. Devam edilsin mi?')) return;
-      allRows = it.rows.map((r) => ({ ...r, id: nextId++ }));
-      sourceName = it.source; skipped = 0; editingArchiveId = it.id; dirty = false;
-      $('dFrom').value = isoDay(new Date(allRows[0].bas));
-      $('dTo').value = isoDay(new Date(allRows[allRows.length - 1].bas));
-      $('work').classList.remove('hidden');
-      flash('msg', `Arşivden açıldı: ${it.range}. Satıra dokunarak düzenleyin, sonra "Arşive kaydet".`);
+    mk('Güvenlik PDF', '', () => makePdf('Guvenlik', rows));
+    mk('Öğretmen PDF', '', () => makePdf('Ogretmen', rows));
+    mk('Göster / düzenle', 'sec', () => {
+      const [y, m, d] = start.split('-').map(Number);
+      $('dFrom').value = start; $('dTo').value = isoDay(new Date(y, m - 1, d + 6));
       document.querySelector('nav button[data-tab=yeni]').click();
       render();
-    });
-    mk('Sil', 'sec', async () => {
-      if (!confirm(it.range + ' arşivden silinsin mi?')) return;
-      await tx('arsiv', 'readwrite', (s) => s.delete(it.id)); renderArchive();
     });
     div.appendChild(btns);
     el.appendChild(div);
   }
 }
 
+/* Yedek: arşivin tamamını Excel olarak indir. Aynı dosya "Excel seç" ile geri yüklenebilir. */
+function exportBackup() {
+  if (!allRows.length) return;
+  const data = allRows.map((r) => ({
+    'Öğretmen': r.ogretmen, 'Ders': r.ders, 'Görüşme Konusu': r.konu, 'Görüşme Yeri': r.yer,
+    'Öğrenci': r.ogrenci, 'Veli': r.veli,
+    'Başlangıç': `${isoDay(new Date(r.bas))}T${hm(new Date(r.bas))}:00`,
+    'Bitiş': `${isoDay(new Date(r.bit))}T${hm(new Date(r.bit))}:00`,
+    'Durum': 1, 'Not': r.not || '', 'Düzenlendi': r.duzenlendi ? 'Evet' : '',
+  }));
+  const ws = XLSX.utils.json_to_sheet(data);
+  ws['!cols'] = [22, 22, 20, 18, 26, 22, 20, 20, 6, 30, 10].map((w) => ({ wch: w }));
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, 'Randevular');
+  const out = XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
+  const name = `Veli_Randevu_Arsiv_Yedek_${isoDay(new Date())}.xlsx`;
+  shareOrDownload(new Blob([out], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), name);
+}
+
+/* ---------- Ayarlar ---------- */
 /* ---------- Ayarlar ---------- */
 function applySettings() {
   $('hTitle').textContent = settings.okul ? settings.okul + ' · Veli Randevu' : 'Veli Randevu Listesi';
@@ -432,56 +492,43 @@ function readLogo(file) {
 function flash(id, text, err) {
   const m = $(id); m.textContent = text; m.classList.toggle('err', !!err); m.style.display = 'block';
 }
-/* Önceki listelerden (arşiv + son açılan liste) tarihi geçmemiş randevuları toplar. */
-const rowKey = (r) => `${r.ogretmen}|${r.ogrenci}|${r.bas}`;
-async function carryOver(newRows) {
-  const today = isoDay(new Date());
-  const archived = (await tx('arsiv', 'readonly', (s) => s.getAll())) || [];
-  const last = (await kvGet('son')) || [];
-  const seen = new Set([...newRows.map(rowKey), ...((await kvGet('silinen')) || [])]);
-  const out = [];
-  for (const r of [...last, ...archived.flatMap((a) => a.rows)]) {
-    if (isoDay(new Date(r.bas)) < today) continue; // tarihi geçmiş: alma
-    const k = rowKey(r);
-    if (seen.has(k)) continue;                      // yeni dosyada zaten var / tekrar
-    seen.add(k);
-    out.push({ ...r, id: nextId++, onceki: true });
-  }
-  return out;
-}
-// Silinen ya da tarihi/öğretmeni değiştirilen randevuların eski hali bir daha taşınmasın.
-async function forget(key) {
-  const set = new Set((await kvGet('silinen')) || []);
-  set.add(key); await kvSet('silinen', [...set]);
-}
-const rememberLast = () => kvSet('son', allRows.map(({ id, ...r }) => r));
 
+/* Yeni Excel: randevular arşive eklenir/güncellenir; elle düzenlenmiş olanlar korunur. */
 async function loadFile(f) {
-  if (dirty && !confirm('Kaydedilmemiş değişiklikler kaybolacak. Devam edilsin mi?')) return;
   try {
-    editingArchiveId = null; dirty = false;
-    sourceName = f.name;
-    const fresh = parseWorkbook(await f.arrayBuffer()).map((r) => ({ ...r, onceki: false }));
-    const carried = await carryOver(fresh);
-    allRows = [...fresh, ...carried];
+    const fresh = parseWorkbook(await f.arrayBuffer());
+    if (!fresh.length) throw new Error('Onaylı randevu bulunamadı.');
+    const silinen = new Set((await kvGet('silinen')) || []);
+    const byKey = new Map(allRows.map((r) => [rowKey(r), r]));
+    let yeni = 0, guncel = 0, ayni = 0, atlanan = 0;
+    const toSave = [];
+    for (const r of fresh) {
+      const k = rowKey(r);
+      if (silinen.has(k) && !r.duzenlendi) { atlanan++; continue; }
+      const old = byKey.get(k);
+      if (!old) { allRows.push(r); byKey.set(k, r); toSave.push(r); yeni++; continue; }
+      if (old.duzenlendi && !r.duzenlendi) { ayni++; continue; } // elle yapılan değişiklik kalsın
+      const changed = ['ders', 'konu', 'yer', 'veli', 'bit', 'not'].some((x) => (old[x] || '') !== (r[x] || ''));
+      if (changed) { Object.assign(old, { ...r, id: old.id }); toSave.push(old); guncel++; } else ayni++;
+    }
+    await putRows(toSave);
     sortRows();
-    if (!allRows.length) throw new Error('Onaylı randevu bulunamadı.');
-    // Tarihi geçmiş randevular varsayılan olarak listeye/PDF'e girmez ("Tümü" ile görülebilir).
-    const today = isoDay(new Date());
-    const last = isoDay(new Date(allRows[allRows.length - 1].bas));
-    $('dFrom').value = last < today ? isoDay(new Date(allRows[0].bas)) : today;
-    $('dTo').value = last;
-    $('work').classList.remove('hidden');
-    const past = fresh.filter((r) => isoDay(new Date(r.bas)) < today).length;
-    flash('msg', `${f.name}: ${fresh.length} onaylı randevu okundu` +
-      (carried.length ? `, önceki listelerden tarihi geçmemiş ${carried.length} randevu eklendi` : '') +
-      (past && last >= today ? `. Tarihi geçmiş ${past} randevu listeye alınmadı` : '') + '.');
-    await rememberLast();
-    render();
+    defaultRange();
+    flash('msg', `${f.name}: ${yeni} yeni randevu arşive eklendi` +
+      (guncel ? `, ${guncel} güncellendi` : '') + (ayni ? `, ${ayni} zaten arşivdeydi` : '') +
+      (atlanan ? `, daha önce sildiğiniz ${atlanan} randevu eklenmedi` : '') +
+      (skipped ? `, ${skipped} onaysız/hatalı satır atlandı` : '') + '.');
+    render(); refreshArchive();
   } catch (e) {
-    $('work').classList.add('hidden');
     flash('msg', 'Hata: ' + e.message, true);
   }
+}
+
+function shareOrDownload(blob, name) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
 }
 
 document.querySelectorAll('nav button').forEach((b) => (b.onclick = () => {
@@ -499,14 +546,13 @@ drop.ondragover = (e) => { e.preventDefault(); drop.classList.add('over'); };
 drop.ondragleave = () => drop.classList.remove('over');
 drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove('over'); e.dataTransfer.files[0] && loadFile(e.dataTransfer.files[0]); };
 $('dFrom').onchange = $('dTo').onchange = render;
-$('fromToday').onclick = () => { $('dFrom').value = isoDay(new Date()); render(); };
-$('allDates').onclick = () => {
-  $('dFrom').value = isoDay(new Date(allRows[0].bas)); $('dTo').value = isoDay(new Date(allRows[allRows.length - 1].bas)); render();
-};
+$('fromToday').onclick = () => { $('dFrom').value = isoDay(new Date()); $('dTo').value = lastDay(); render(); };
+$('allDates').onclick = () => { $('dFrom').value = isoDay(new Date(allRows[0].bas)); $('dTo').value = lastDay(); render(); };
 $('pdfGuv').onclick = () => makePdf('Guvenlik', filtered());
 $('pdfOgr').onclick = () => makePdf('Ogretmen', filtered());
-$('save').onclick = saveArchive;
 $('addRow').onclick = () => openEditor(null);
+$('archSearch').oninput = renderArchive;
+$('backup').onclick = exportBackup;
 
 let pendingLogo;
 $('sLogo').onchange = async (e) => {
@@ -525,6 +571,10 @@ $('sSave').onclick = async () => {
 (async () => {
   settings = (await kvGet('settings')) || settings;
   applySettings();
+  allRows = ((await tx('randevular', 'readonly', (s) => s.getAll())) || []).map((r) => ({ ...r, id: nextId++ }));
+  sortRows();
+  if (allRows.length) defaultRange();
+  render();
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
   if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js');
 })();
