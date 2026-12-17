@@ -145,6 +145,8 @@ function weekStart(d) {
 function render() {
   $('work').classList.toggle('hidden', !allRows.length);
   const rows = filtered();
+  const multi = multiInfo();
+  updateDayLabels();
   const noVeli = rows.filter((r) => !r.veli).length;
   const ogr = new Set(rows.map((r) => r.ogretmen)).size;
   const gun = new Set(rows.map((r) => isoDay(new Date(r.bas)))).size;
@@ -157,7 +159,9 @@ function render() {
     '<tr><th>Tarih</th><th>Saat</th><th>Öğretmen</th><th>Öğrenci</th><th>Veli</th><th>Yer</th></tr>' +
     rows.map((r) => {
       const d = new Date(r.bas);
-      const mark = r.duzenlendi ? ' <span class="ed">düzenlendi</span>' : '';
+      const m = multi.get(r.id);
+      const mark = (r.duzenlendi ? ' <span class="ed">düzenlendi</span>' : '') +
+        (m ? ` <span class="multi">aynı gün ${m.n} görüşme (${m.i}/${m.n})</span>` : '');
       const not = r.not ? `<br><span class="muted">Not: ${esc(r.not)}</span>` : '';
       return `<tr data-id="${r.id}" class="${r.veli ? '' : 'noveli'}"><td>${trDay(d)} ${GUNLER[d.getDay()]}${mark}</td><td>${hm(d)}–${hm(new Date(r.bit))}</td>` +
         `<td>${esc(r.ogretmen)}</td><td>${esc(r.ogrenci)}${not}</td><td>${esc(r.veli || '—')}</td><td>${esc(r.yer)}</td></tr>`;
@@ -266,6 +270,7 @@ const tableLayout = {
 
 function guvenlikDoc(rows) {
   const content = [];
+  const multi = multiInfo();
   content.push({
     text: [
       { text: `${rows.length} randevu`, bold: true }, '  ·  ',
@@ -285,7 +290,10 @@ function guvenlikDoc(rows) {
         { text: i + 1, fillColor: fill, color: '#666' },
         { text: `${hm(new Date(r.bas))}–${hm(new Date(r.bit))}`, bold: true, fillColor: fill, noWrap: true },
         { stack: [{ text: r.veli || '(belirtilmemiş)', italics: !r.veli, color: r.veli ? '#000' : '#8a4b00' }, ...(r.not ? [{ text: 'Not: ' + r.not, fontSize: 7.5, color: '#1e3a8a', margin: [0, 1, 0, 0] }] : [])], fillColor: fill },
-        { text: r.ogrenci, fillColor: fill },
+        { stack: [{ text: r.ogrenci }, ...(multi.get(r.id) ? [{
+          text: (() => { const m = multi.get(r.id); return `Aynı gün ${m.n} görüşme (${m.i}/${m.n}) · ` +
+            m.list.filter((x) => x !== r).map((x) => `${hm(new Date(x.bas))} ${soyad(x.ogretmen)}`).join(', '); })(),
+          fontSize: 7.5, bold: true, color: '#b42318', margin: [0, 1, 0, 0] }] : [])], fillColor: fill },
         { text: r.ogretmen, fillColor: fill },
         { text: r.yer, bold: yerFarkli, fillColor: fill },
         { canvas: [{ type: 'rect', x: 9, y: 1, w: 9, h: 9, lineWidth: 0.8, lineColor: '#333' }], fillColor: fill },
@@ -372,11 +380,12 @@ function ogretmenDoc(rows) {
 function fileName(kind, rows) {
   const a = new Date(rows[0].bas), b = new Date(rows[rows.length - 1].bas);
   const f = (d) => `${pad(d.getDate())}.${pad(d.getMonth() + 1)}`;
-  return `Veli_Gorusme_${kind}_${f(a)}-${f(b)}.${b.getFullYear()}.pdf`;
+  const span = isoDay(a) === isoDay(b) ? f(b) : `${f(a)}-${f(b)}`;
+  return `Veli_Gorusme_${kind}_${span}.${b.getFullYear()}.pdf`;
 }
 
 async function makePdf(kind, rows) {
-  const def = kind === 'Guvenlik' ? guvenlikDoc(rows) : ogretmenDoc(rows);
+  const def = kind === 'Guvenlik' ? guvenlikDoc(rows) : kind === 'Ozet' ? summaryDoc() : ogretmenDoc(rows);
   const blob = await new Promise((res) => pdfMake.createPdf(def).getBlob(res));
   const name = fileName(kind, rows);
   const file = new File([blob], name, { type: 'application/pdf' });
@@ -488,6 +497,224 @@ function readLogo(file) {
   });
 }
 
+/* ---------- Aynı gün birden çok görüşme ---------- */
+// Anahtar: gün + öğrenci (veli adı çoğu kayıtta boş olduğundan öğrenci esas alınır).
+function multiInfo() {
+  const g = new Map();
+  allRows.forEach((r) => {
+    const k = isoDay(new Date(r.bas)) + '|' + r.ogrenci;
+    if (!g.has(k)) g.set(k, []);
+    g.get(k).push(r);
+  });
+  const info = new Map();
+  for (const list of g.values()) {
+    if (list.length < 2) continue;
+    list.sort((a, b) => a.bas - b.bas);
+    list.forEach((r, i) => info.set(r.id, { n: list.length, i: i + 1, list }));
+  }
+  return info;
+}
+const tc = (s) => String(s || '').toLocaleLowerCase('tr').replace(/(^|[\s-])(\S)/g, (m, a, b) => a + b.toLocaleUpperCase('tr'));
+const soyad = (s) => tc(String(s).split(' ').pop());
+
+/* ---------- Günlük güvenlik listesi ---------- */
+function nextSchoolDay() {
+  const d = new Date();
+  do d.setDate(d.getDate() + 1); while (d.getDay() === 0 || d.getDay() === 6);
+  return d;
+}
+function updateDayLabels() {
+  const t = new Date(), n = nextSchoolDay();
+  const cnt = (d) => allRows.filter((r) => isoDay(new Date(r.bas)) === isoDay(d)).length;
+  $('dayTodayLbl').textContent = `${trDay(t)} ${GUNLER[t.getDay()]} · ${cnt(t)} randevu`;
+  $('dayNext').firstChild.textContent = n.getDate() === new Date(t.getTime() + 864e5).getDate() ? 'Yarının güvenlik listesi' : `${GUNLER[n.getDay()]} günün güvenlik listesi`;
+  $('dayNextLbl').textContent = `${trDay(n)} ${GUNLER[n.getDay()]} · ${cnt(n)} randevu`;
+}
+async function dayPdf(d) {
+  const k = isoDay(d);
+  $('dFrom').value = k; $('dTo').value = k; render();
+  const rows = filtered();
+  if (!rows.length) { flash('msg', `${trDay(d)} ${GUNLER[d.getDay()]} için randevu yok.`); return; }
+  await makePdf('Guvenlik', rows);
+}
+$('dayToday').onclick = () => dayPdf(new Date());
+$('dayNext').onclick = () => dayPdf(nextSchoolDay());
+
+/* ---------- Öğretmene hazır mesaj ---------- */
+function teacherMessage(name, rows) {
+  const lines = rows.map((r) => {
+    const d = new Date(r.bas);
+    let t = `• ${pad(d.getDate())}.${pad(d.getMonth() + 1)} ${GUNLER[d.getDay()]} ${hm(d)}–${hm(new Date(r.bit))} · ${tc(r.ogrenci)}`;
+    if (r.veli) t += ` (Veli: ${tc(r.veli)})`;
+    if (r.yer) t += ` · ${r.yer}`;
+    if (r.konu) t += ` · ${r.konu}`;
+    if (r.not) t += `\n   Not: ${r.not}`;
+    return t;
+  });
+  const range = rangeText(rows);
+  return `Sayın ${tc(name)},\n${range.includes('–') ? range + ' tarihleri arasındaki' : range + ' tarihli'} veli görüşme randevularınız:\n\n` +
+    lines.join('\n') + '\n\nİyi çalışmalar.' + (settings.okul ? `\n${settings.okul} İdaresi` : '');
+}
+function openMessages() {
+  const rows = filtered();
+  const groups = new Map();
+  rows.forEach((r) => { if (!groups.has(r.ogretmen)) groups.set(r.ogretmen, []); groups.get(r.ogretmen).push(r); });
+  $('msgRange').textContent = `${rangeText(rows)} · ${groups.size} öğretmen. "Paylaş" ile WhatsApp/Mesajlar'dan kişiyi seçin.`;
+  const list = $('msgList');
+  list.innerHTML = '';
+  for (const name of [...groups.keys()].sort(trCmp)) {
+    const text = teacherMessage(name, groups.get(name));
+    const box = document.createElement('div');
+    box.className = 'tmsg';
+    box.innerHTML = `<b>${esc(tc(name))}</b> <span class="muted">· ${groups.get(name).length} randevu</span>`;
+    const ta = document.createElement('textarea');
+    ta.rows = Math.min(8, groups.get(name).length + 4); ta.value = text;
+    const row = document.createElement('div'); row.className = 'row';
+    const mk = (t, cls, fn) => { const b = document.createElement('button'); b.className = 'btn sm ' + cls; b.textContent = t; b.onclick = fn; row.appendChild(b); };
+    if (navigator.share) mk('Paylaş', '', async () => { try { await navigator.share({ text: ta.value }); } catch (e) { /* vazgeçildi */ } });
+    mk('Kopyala', 'sec', async (e) => {
+      try { await navigator.clipboard.writeText(ta.value); } catch { ta.select(); document.execCommand('copy'); }
+      e.target.textContent = 'Kopyalandı ✓'; setTimeout(() => (e.target.textContent = 'Kopyala'), 1500);
+    });
+    box.append(ta, row);
+    list.appendChild(box);
+  }
+  $('msgDlg').showModal();
+}
+$('msgOpen').onclick = openMessages;
+$('msgClose').onclick = () => $('msgDlg').close();
+
+/* ---------- Dönem özeti ---------- */
+function schoolYearPresets() {
+  const now = new Date();
+  const y = now.getMonth() >= 8 ? now.getFullYear() : now.getFullYear() - 1; // eğitim yılı Eylül'de başlar
+  const P = (label, a, b) => ({ label, a, b });
+  const out = [
+    P(`${y}-${y + 1} 1. dönem`, `${y}-09-01`, `${y + 1}-01-31`),
+    P(`${y}-${y + 1} 2. dönem`, `${y + 1}-02-01`, `${y + 1}-06-30`),
+    P(`${y}-${y + 1} eğitim yılı`, `${y}-09-01`, `${y + 1}-08-31`),
+    P(`${y - 1}-${y} eğitim yılı`, `${y - 1}-09-01`, `${y}-08-31`),
+    P('Bu ay', isoDay(new Date(now.getFullYear(), now.getMonth(), 1)), isoDay(new Date(now.getFullYear(), now.getMonth() + 1, 0))),
+  ];
+  if (allRows.length) out.push(P('Tüm arşiv', isoDay(new Date(allRows[0].bas)), lastDay()));
+  out.push(P('Özel aralık', '', ''));
+  return out;
+}
+function initSummary() {
+  const sel = $('oPreset');
+  const ps = schoolYearPresets();
+  const cur = sel.value;
+  sel.innerHTML = ps.map((p, i) => `<option value="${i}">${p.label}</option>`).join('');
+  if (cur !== '' && cur < ps.length) sel.value = cur;
+  else {
+    // Bugünün düştüğü dönemi seç.
+    const t = isoDay(new Date());
+    sel.value = String(Math.max(0, ps.findIndex((p) => p.a <= t && t <= p.b)));
+    applyPreset();
+  }
+  renderSummary();
+}
+function applyPreset() {
+  const p = schoolYearPresets()[+$('oPreset').value];
+  if (p && p.a) { $('oFrom').value = p.a; $('oTo').value = p.b; }
+}
+function summaryData() {
+  const f = $('oFrom').value, t = $('oTo').value;
+  const rows = allRows.filter((r) => { const d = isoDay(new Date(r.bas)); return (!f || d >= f) && (!t || d <= t); });
+  const count = (keyFn) => {
+    const m = new Map();
+    rows.forEach((r) => { const k = keyFn(r) || '(belirtilmemiş)'; m.set(k, (m.get(k) || 0) + 1); });
+    return [...m.entries()].sort((a, b) => b[1] - a[1] || trCmp(a[0], b[0]));
+  };
+  const teachers = new Map();
+  rows.forEach((r) => {
+    const x = teachers.get(r.ogretmen) || { n: 0, ders: new Set(), ogr: new Set() };
+    x.n++; if (r.ders) x.ders.add(r.ders); x.ogr.add(r.ogrenci);
+    teachers.set(r.ogretmen, x);
+  });
+  const months = new Map();
+  rows.forEach((r) => {
+    const d = new Date(r.bas), k = `${d.getFullYear()}-${pad(d.getMonth() + 1)}`;
+    months.set(k, (months.get(k) || 0) + 1);
+  });
+  return {
+    f, t, rows,
+    ogrenci: new Set(rows.map((r) => r.ogrenci)).size,
+    veliBos: rows.filter((r) => !r.veli).length,
+    teachers: [...teachers.entries()].sort((a, b) => b[1].n - a[1].n || trCmp(a[0], b[0])),
+    konu: count((r) => r.konu),
+    ders: count((r) => r.ders),
+    months: [...months.entries()].sort((a, b) => a[0].localeCompare(b[0]))
+      .map(([k, n]) => { const [y, m] = k.split('-'); return [`${AYLAR[+m - 1]} ${y}`, n]; }),
+    students: count((r) => r.ogrenci).filter(([, n]) => n >= 3),
+  };
+}
+function renderSummary() {
+  const S = summaryData();
+  const out = $('oOut');
+  if (!S.rows.length) { out.innerHTML = '<div class="card muted">Bu aralıkta arşivde randevu yok.</div>'; $('oPdf').disabled = true; return; }
+  $('oPdf').disabled = false;
+  const pct = (n) => `<span class="pct">%${Math.round((n / S.rows.length) * 100)}</span>`;
+  const tbl = (head, rows) => `<table><tr>${head.map((h) => `<th>${h}</th>`).join('')}</tr>${rows.map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join('')}</tr>`).join('')}</table>`;
+  out.innerHTML =
+    `<div class="card"><div class="stats" style="margin:0">
+      <div class="stat"><b>${S.rows.length}</b>görüşme</div>
+      <div class="stat"><b>${S.teachers.length}</b>öğretmen</div>
+      <div class="stat"><b>${S.ogrenci}</b>öğrenci</div>
+      <div class="stat"><b>${S.months.length}</b>ay</div>
+      <div class="stat ${S.veliBos ? 'warn' : ''}"><b>%${Math.round((S.veliBos / S.rows.length) * 100)}</b>veli adı boş</div>
+    </div><p class="muted" style="margin:8px 0 0">${rangeText(S.rows)}</p></div>
+    <div class="ogrid">
+      <div class="card"><h3>Öğretmenlere göre</h3>${tbl(['Öğretmen', 'Ders', 'Görüşme', 'Öğrenci'],
+        S.teachers.map(([n, x]) => [esc(n), esc([...x.ders].join(', ')), `${x.n} ${pct(x.n)}`, x.ogr.size]))}</div>
+      <div class="card"><h3>Görüşme konusuna göre</h3>${tbl(['Konu', 'Görüşme'], S.konu.map(([k, n]) => [esc(k), `${n} ${pct(n)}`]))}
+        <h3 style="margin-top:16px">Aylara göre</h3>${tbl(['Ay', 'Görüşme'], S.months.map(([k, n]) => [k, n]))}</div>
+      <div class="card"><h3>Derse göre</h3>${tbl(['Ders', 'Görüşme'], S.ders.map(([k, n]) => [esc(k), `${n} ${pct(n)}`]))}</div>
+      <div class="card"><h3>3 ve daha fazla görüşmesi olan öğrenciler</h3>${S.students.length
+        ? tbl(['Öğrenci', 'Görüşme'], S.students.map(([k, n]) => [esc(k), n])) : '<span class="muted">Yok.</span>'}</div>
+    </div>`;
+}
+function summaryDoc() {
+  const S = summaryData();
+  const pct = (n) => `%${Math.round((n / S.rows.length) * 100)}`;
+  const T = (title, head, body, widths) => ({
+    unbreakable: body.length < 25,
+    stack: [
+      { text: title, bold: true, fontSize: 11, color: COLOR, margin: [0, 10, 0, 4] },
+      { table: { headerRows: 1, widths, body: [head.map((h) => ({ text: h, bold: true, fillColor: HEAD })), ...body] }, layout: tableLayout },
+    ],
+  });
+  const preset = schoolYearPresets()[+$('oPreset').value];
+  return {
+    pageSize: 'A4', pageMargins: [30, 30, 30, 34],
+    defaultStyle: { font: 'Roboto', fontSize: 9 },
+    content: [
+      ...header('Veli Görüşmeleri — Dönem Özeti' + (preset && preset.a ? ` (${preset.label})` : ''), S.rows),
+      { columns: [
+        ['Toplam görüşme', S.rows.length], ['Öğretmen', S.teachers.length], ['Öğrenci', S.ogrenci],
+        ['Veli adı boş', `${S.veliBos} (${pct(S.veliBos)})`],
+      ].map(([k, v]) => ({ stack: [{ text: String(v), bold: true, fontSize: 16, color: COLOR }, { text: k, color: '#555' }] })) },
+      T('Öğretmenlere göre', ['Öğretmen', 'Ders', 'Görüşme', 'Pay', 'Öğrenci'],
+        S.teachers.map(([n, x]) => [n, [...x.ders].join(', '), x.n, pct(x.n), x.ogr.size]), ['*', '*', 50, 40, 45]),
+      { columns: [
+        T('Görüşme konusuna göre', ['Konu', 'Görüşme', 'Pay'], S.konu.map(([k, n]) => [k, n, pct(n)]), ['*', 45, 35]),
+        T('Aylara göre', ['Ay', 'Görüşme'], S.months.map(([k, n]) => [k, n]), ['*', 45]),
+      ], columnGap: 16 },
+      { columns: [
+        T('Derse göre', ['Ders', 'Görüşme', 'Pay'], S.ders.map(([k, n]) => [k, n, pct(n)]), ['*', 45, 35]),
+        S.students.length
+          ? T('3+ görüşmesi olan öğrenciler', ['Öğrenci', 'Görüşme'], S.students.map(([k, n]) => [k, n]), ['*', 45])
+          : { text: '' },
+      ], columnGap: 16 },
+    ],
+    footer,
+    info: { title: 'Veli Görüşmeleri - Özet ' + rangeText(S.rows) },
+  };
+}
+$('oPreset').onchange = () => { applyPreset(); renderSummary(); };
+$('oFrom').onchange = $('oTo').onchange = () => { $('oPreset').value = String(schoolYearPresets().length - 1); renderSummary(); };
+$('oPdf').onclick = () => makePdf('Ozet', summaryData().rows);
+
 /* ---------- UI ---------- */
 function flash(id, text, err) {
   const m = $(id); m.textContent = text; m.classList.toggle('err', !!err); m.style.display = 'block';
@@ -533,8 +760,9 @@ function shareOrDownload(blob, name) {
 
 document.querySelectorAll('nav button').forEach((b) => (b.onclick = () => {
   document.querySelectorAll('nav button').forEach((x) => x.classList.toggle('on', x === b));
-  ['yeni', 'arsiv', 'ayar'].forEach((t) => $('tab-' + t).classList.toggle('hidden', t !== b.dataset.tab));
+  ['yeni', 'arsiv', 'ozet', 'ayar'].forEach((t) => $('tab-' + t).classList.toggle('hidden', t !== b.dataset.tab));
   if (b.dataset.tab === 'arsiv') renderArchive();
+  if (b.dataset.tab === 'ozet') initSummary();
 }));
 const drop = $('drop');
 drop.onclick = () => $('file').click();

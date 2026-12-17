@@ -1,5 +1,5 @@
 // Çevrimdışı çalışma: uygulama dosyalarını önbelleğe alır. Sürüm değişince CACHE adını artırın.
-const CACHE = 'veli-randevu-v4';
+const CACHE = 'veli-randevu-v5';
 const FILES = ['./', 'index.html', 'app.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png',
   'lib/xlsx.full.min.js', 'lib/pdfmake.min.js', 'lib/vfs_fonts.js'];
 self.addEventListener('install', (e) => e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES)).then(() => self.skipWaiting())));

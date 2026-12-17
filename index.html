@@ -48,6 +48,16 @@
   .arch { display:flex; justify-content:space-between; align-items:center; gap:10px; padding:10px 0; border-bottom:1px solid var(--line); flex-wrap:wrap; }
   .arch:last-child { border:0; }
   .hidden { display:none !important; }
+  .quick { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-bottom:14px; }
+  .quick .btn { padding:14px 10px; background:#2b5c8a; }
+  .quick small { display:block; font-weight:400; font-size:12px; opacity:.85; margin-top:2px; }
+  .multi { color:#b42318; font-size:11px; font-weight:600; white-space:nowrap; }
+  .tmsg { border:1px solid var(--line); border-radius:8px; padding:10px; margin-bottom:10px; }
+  .tmsg textarea { width:100%; font:13px/1.4 inherit; border:1px solid var(--line); border-radius:6px; padding:6px; margin:6px 0; resize:vertical; }
+  select { font:inherit; padding:8px 10px; border:1px solid #b9c4d0; border-radius:7px; background:#fff; }
+  .ogrid { display:grid; grid-template-columns:repeat(auto-fit, minmax(300px, 1fr)); gap:14px; }
+  .ogrid h3 { margin:0 0 8px; font-size:15px; color:var(--c); }
+  .pct { color:#667; font-size:12px; }
   #tbl tr[data-id] { cursor:pointer; }
   #tbl tr[data-id]:hover td { background:#e9f0f8; }
   .ed { color:#1f6feb; font-size:11px; font-weight:600; }
@@ -71,6 +81,7 @@
 <nav>
   <button data-tab="yeni" class="on">Yeni Liste</button>
   <button data-tab="arsiv">Arşiv</button>
+  <button data-tab="ozet">Özet</button>
   <button data-tab="ayar">Ayarlar</button>
 </nav>
 <main>
@@ -86,6 +97,10 @@
     </div>
 
     <div class="card hidden" id="work">
+      <div class="quick">
+        <button class="btn" id="dayToday">Bugünün güvenlik listesi<small id="dayTodayLbl"></small></button>
+        <button class="btn" id="dayNext">Yarının güvenlik listesi<small id="dayNextLbl"></small></button>
+      </div>
       <div class="row">
         <label>Başlangıç <input type="date" id="dFrom"></label>
         <label>Bitiş <input type="date" id="dTo"></label>
@@ -96,10 +111,11 @@
       <div class="row" style="margin-bottom:12px">
         <button class="btn" id="pdfGuv">Güvenlik PDF</button>
         <button class="btn" id="pdfOgr">Öğretmen PDF</button>
+        <button class="btn sec" id="msgOpen">Öğretmen mesajları</button>
         <button class="btn sec" id="addRow">+ Randevu ekle</button>
       </div>
       <div class="tablewrap"><table id="tbl"></table></div>
-      <p class="muted">Düzenlemek için satıra dokunun. Turuncu satırlar: veli adı boş. Tüm randevular ve değişiklikler otomatik olarak arşive kaydedilir.</p>
+      <p class="muted">Düzenlemek için satıra dokunun. Turuncu satırlar: veli adı boş. Kırmızı etiket: öğrencinin velisi aynı gün birden çok öğretmenle görüşecek. Tüm randevular ve değişiklikler otomatik olarak arşive kaydedilir.</p>
     </div>
   </section>
 
@@ -115,6 +131,22 @@
     </div>
     <p class="muted">Arşiv yalnızca bu cihazda tutulur; cihazlar arasında paylaşılmaz. Ayda bir "Yedeği indir" ile Excel yedeği alıp iCloud Drive'a kaydedin.
     Yedeği geri yüklemek için "Yeni Liste" sekmesinde bu Excel dosyasını seçmeniz yeterli.</p>
+  </section>
+
+  <!-- ÖZET -->
+  <section id="tab-ozet" class="hidden">
+    <div class="card">
+      <div class="row">
+        <label>Dönem
+          <select id="oPreset"></select>
+        </label>
+        <label>Başlangıç <input type="date" id="oFrom"></label>
+        <label>Bitiş <input type="date" id="oTo"></label>
+        <button class="btn" id="oPdf">Özet PDF</button>
+      </div>
+    </div>
+    <div id="oOut"></div>
+    <p class="muted">Özet yalnızca arşivdeki randevulardan hesaplanır. Uygulamayı kullanmaya başlamadan önceki dönemler için MEB'den o tarihlerin Excel'ini indirip yüklemeniz yeterli.</p>
   </section>
 
   <!-- AYARLAR -->
@@ -155,6 +187,14 @@
       <button type="submit" class="btn" value="ok">Kaydet</button>
     </div>
   </form>
+</dialog>
+<dialog id="msgDlg">
+  <div style="padding:18px">
+    <h2 style="margin:0 0 4px;font-size:17px;color:var(--c)">Öğretmen mesajları</h2>
+    <p class="muted" id="msgRange" style="margin:0 0 12px"></p>
+    <div id="msgList" style="max-height:60vh;overflow:auto"></div>
+    <div class="dlgbtns"><button type="button" class="btn sec" id="msgClose">Kapat</button></div>
+  </div>
 </dialog>
 <datalist id="lOgr"></datalist><datalist id="lDers"></datalist><datalist id="lKonu"></datalist><datalist id="lYer"></datalist>
 
