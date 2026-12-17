@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<!-- Uygulamanın internete veri göndermesini tarayıcı düzeyinde engeller -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Veli Randevu</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-192.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Veli Randevu">
+<meta name="theme-color" content="#1f3a5f">
+<style>
+  :root { --c:#1f3a5f; --bg:#f4f6f9; --line:#dde3ea; --warn:#b54708; --warnbg:#fff4e5; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:#1d2633;
+         padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+  header { background:var(--c); color:#fff; padding:14px 18px; display:flex; align-items:center; gap:12px; }
+  header img { height:36px; width:36px; object-fit:contain; background:#fff; border-radius:6px; }
+  header h1 { font-size:17px; margin:0; flex:1; }
+  nav { display:flex; gap:4px; background:#fff; border-bottom:1px solid var(--line); padding:0 10px; }
+  nav button { border:0; background:none; padding:12px 14px; font:inherit; color:#556; border-bottom:3px solid transparent; cursor:pointer; }
+  nav button.on { color:var(--c); border-color:var(--c); font-weight:600; }
+  main { max-width:980px; margin:0 auto; padding:16px; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:10px; padding:16px; margin-bottom:14px; }
+  .drop { border:2px dashed #9fb0c4; border-radius:10px; padding:28px 16px; text-align:center; cursor:pointer; color:#445; }
+  .drop.over { background:#e9f0f8; }
+  .row { display:flex; flex-wrap:wrap; gap:10px; align-items:end; }
+  label { font-size:13px; color:#556; display:flex; flex-direction:column; gap:4px; }
+  input[type=date], input[type=text] { font:inherit; padding:8px 10px; border:1px solid #b9c4d0; border-radius:7px; min-width:150px; }
+  .btn { font:inherit; border:0; border-radius:8px; padding:10px 16px; background:var(--c); color:#fff; cursor:pointer; font-weight:600; }
+  .btn.sec { background:#e6ecf3; color:var(--c); }
+  .btn.sm { padding:6px 10px; font-size:13px; font-weight:500; }
+  .btn:disabled { opacity:.45; cursor:default; }
+  .stats { display:flex; gap:10px; flex-wrap:wrap; margin:12px 0; }
+  .stat { background:var(--bg); border-radius:8px; padding:8px 12px; font-size:13px; }
+  .stat b { display:block; font-size:20px; color:var(--c); }
+  .stat.warn b { color:var(--warn); }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { background:#eef2f7; position:sticky; top:0; }
+  tr.noveli td { background:var(--warnbg); }
+  .tablewrap { max-height:420px; overflow:auto; border:1px solid var(--line); border-radius:8px; }
+  .muted { color:#667; font-size:13px; }
+  .msg { padding:10px 12px; border-radius:8px; background:#e8f5ee; color:#14532d; margin-top:10px; display:none; }
+  .msg.err { background:#fdecec; color:#8a1c1c; }
+  .arch { display:flex; justify-content:space-between; align-items:center; gap:10px; padding:10px 0; border-bottom:1px solid var(--line); flex-wrap:wrap; }
+  .arch:last-child { border:0; }
+  .hidden { display:none !important; }
+  .logoprev { height:64px; border:1px solid var(--line); border-radius:8px; padding:4px; background:#fff; }
+</style>
+</head>
+<body>
+<header>
+  <img id="hLogo" class="hidden" alt="">
+  <h1 id="hTitle">Veli Randevu Listesi</h1>
+</header>
+<nav>
+  <button data-tab="yeni" class="on">Yeni Liste</button>
+  <button data-tab="arsiv">Arşiv</button>
+  <button data-tab="ayar">Ayarlar</button>
+</nav>
+<main>
+  <!-- YENİ -->
+  <section id="tab-yeni">
+    <div class="card">
+      <div class="drop" id="drop">
+        <b>MEB Excel dosyasını seç</b><br>
+        <span class="muted">okulrandevu.meb.gov.tr → onaylılar → Excel indir. Dosya bu cihazdan dışarı gönderilmez.</span>
+        <input type="file" id="file" accept=".xlsx,.xls" hidden>
+      </div>
+      <div class="msg" id="msg"></div>
+    </div>
+
+    <div class="card hidden" id="work">
+      <div class="row">
+        <label>Başlangıç <input type="date" id="dFrom"></label>
+        <label>Bitiş <input type="date" id="dTo"></label>
+        <button class="btn sec sm" id="fromToday">Bugünden itibaren</button>
+        <button class="btn sec sm" id="allDates">Tümü</button>
+      </div>
+      <div class="stats" id="stats"></div>
+      <div class="row" style="margin-bottom:12px">
+        <button class="btn" id="pdfGuv">Güvenlik PDF</button>
+        <button class="btn" id="pdfOgr">Öğretmen PDF</button>
+        <button class="btn sec" id="save">Arşive kaydet</button>
+      </div>
+      <div class="tablewrap"><table id="tbl"></table></div>
+      <p class="muted">Turuncu satırlar: veli adı sistemde boş.</p>
+    </div>
+  </section>
+
+  <!-- ARŞİV -->
+  <section id="tab-arsiv" class="hidden">
+    <div class="card">
+      <div id="archList" class="muted">Arşiv boş.</div>
+    </div>
+    <p class="muted">Arşiv yalnızca bu cihazda tutulur. iPhone'da güvence için üretilen PDF'leri ayrıca Dosyalar / iCloud Drive'a kaydedin.</p>
+  </section>
+
+  <!-- AYARLAR -->
+  <section id="tab-ayar" class="hidden">
+    <div class="card">
+      <label>Okul adı <input type="text" id="sName" placeholder="Örn. ... Ortaokulu"></label>
+      <p></p>
+      <label>Logo (PNG/JPG)
+        <input type="file" id="sLogo" accept="image/png,image/jpeg">
+      </label>
+      <p><img id="logoPrev" class="logoprev hidden" alt=""> <button class="btn sec sm hidden" id="logoDel">Logoyu kaldır</button></p>
+      <button class="btn" id="sSave">Kaydet</button>
+      <div class="msg" id="sMsg"></div>
+    </div>
+  </section>
+</main>
+
+<script src="lib/xlsx.full.min.js"></script>
+<script src="lib/pdfmake.min.js"></script>
+<script src="lib/vfs_fonts.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

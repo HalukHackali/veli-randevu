@@ -1,0 +1,6 @@
+# Kişisel veri asla depoya girmez
+*.xlsx
+*.xls
+*.csv
+*.pdf
+.DS_Store

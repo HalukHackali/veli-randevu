@@ -1,0 +1,421 @@
+'use strict';
+/* Veli Randevu Listesi — tüm işlem cihaz içinde; ağa veri gönderilmez. */
+
+const GUNLER = ['Pazar', 'Pazartesi', 'Salı', 'Çarşamba', 'Perşembe', 'Cuma', 'Cumartesi'];
+const $ = (id) => document.getElementById(id);
+
+/* ---------- Depolama (IndexedDB) ---------- */
+const db = new Promise((res, rej) => {
+  const r = indexedDB.open('veli-randevu', 1);
+  r.onupgradeneeded = () => {
+    r.result.createObjectStore('kv');
+    r.result.createObjectStore('arsiv', { keyPath: 'id' });
+  };
+  r.onsuccess = () => res(r.result);
+  r.onerror = () => rej(r.error);
+});
+async function tx(store, mode, fn) {
+  const d = await db;
+  return new Promise((res, rej) => {
+    const t = d.transaction(store, mode);
+    const req = fn(t.objectStore(store));
+    t.oncomplete = () => res(req && req.result);
+    t.onerror = () => rej(t.error);
+  });
+}
+const kvGet = (k) => tx('kv', 'readonly', (s) => s.get(k));
+const kvSet = (k, v) => tx('kv', 'readwrite', (s) => s.put(v, k));
+
+/* ---------- Durum ---------- */
+let settings = { okul: '', logo: null };
+let allRows = [];
+let sourceName = '';
+let skipped = 0;
+
+/* ---------- Yardımcılar ---------- */
+const pad = (n) => String(n).padStart(2, '0');
+const isoDay = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const trDay = (d) => `${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${d.getFullYear()}`;
+const hm = (d) => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+const trCmp = (a, b) => a.localeCompare(b, 'tr');
+
+function toDate(v) {
+  if (v instanceof Date) return v;
+  if (typeof v === 'number') return new Date(Math.round((v - 25569) * 864e5) + new Date().getTimezoneOffset() * 6e4);
+  if (typeof v === 'string' && v.trim()) {
+    const s = v.trim();
+    let m = s.match(/^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})/);
+    if (m) return new Date(+m[1], m[2] - 1, +m[3], +m[4], +m[5]);
+    m = s.match(/^(\d{1,2})\.(\d{1,2})\.(\d{4})\s+(\d{1,2}):(\d{2})/);
+    if (m) return new Date(+m[3], m[2] - 1, +m[1], +m[4], +m[5]);
+  }
+  return null;
+}
+const norm = (s) => String(s || '').toLocaleUpperCase('tr').replace(/\s+/g, ' ').trim();
+
+/* ---------- Excel okuma ---------- */
+function parseWorkbook(buf) {
+  const wb = XLSX.read(buf, { type: 'array', cellDates: true });
+  const ws = wb.Sheets[wb.SheetNames[0]];
+  const raw = XLSX.utils.sheet_to_json(ws, { defval: '', raw: true });
+  if (!raw.length) throw new Error('Dosyada satır bulunamadı.');
+  const keys = Object.keys(raw[0]);
+  const col = (name) => keys.find((k) => norm(k) === norm(name));
+  const need = ['Öğretmen', 'Öğrenci', 'Başlangıç'];
+  const miss = need.filter((n) => !col(n));
+  if (miss.length) throw new Error('Beklenen sütun(lar) yok: ' + miss.join(', ') + '. MEB Excel çıktısı olduğundan emin olun.');
+  const C = {};
+  ['Hafta', 'Öğretmen', 'Ders', 'Görüşme Konusu', 'Görüşme Yeri', 'Öğrenci', 'Veli', 'Başlangıç', 'Bitiş', 'Durum', 'Açıklama']
+    .forEach((n) => (C[n] = col(n)));
+  const out = [];
+  skipped = 0;
+  for (const r of raw) {
+    const bas = toDate(r[C['Başlangıç']]);
+    if (!bas) { skipped++; continue; }
+    // Durum sütunu varsa yalnızca 1 (onaylı) alınır.
+    if (C['Durum'] && String(r[C['Durum']]).trim() !== '' && String(r[C['Durum']]).trim() !== '1') { skipped++; continue; }
+    out.push({
+      ogretmen: norm(r[C['Öğretmen']]),
+      ders: String(r[C['Ders']] || '').trim(),
+      konu: String(r[C['Görüşme Konusu']] || '').trim(),
+      yer: String(r[C['Görüşme Yeri']] || '').trim(),
+      ogrenci: norm(r[C['Öğrenci']]),
+      veli: norm(r[C['Veli']]),
+      bas: bas.getTime(),
+      bit: (toDate(r[C['Bitiş']]) || new Date(bas.getTime() + 20 * 6e4)).getTime(),
+    });
+  }
+  out.sort((a, b) => a.bas - b.bas || trCmp(a.ogretmen, b.ogretmen));
+  return out;
+}
+
+/* ---------- Filtre ---------- */
+function filtered() {
+  const f = $('dFrom').value, t = $('dTo').value;
+  return allRows.filter((r) => {
+    const d = isoDay(new Date(r.bas));
+    return (!f || d >= f) && (!t || d <= t);
+  });
+}
+function rangeText(rows) {
+  if (!rows.length) return '';
+  const a = new Date(rows[0].bas), b = new Date(rows[rows.length - 1].bas);
+  return isoDay(a) === isoDay(b) ? trDay(a) : `${trDay(a)} – ${trDay(b)}`;
+}
+
+function render() {
+  const rows = filtered();
+  const noVeli = rows.filter((r) => !r.veli).length;
+  const ogr = new Set(rows.map((r) => r.ogretmen)).size;
+  const gun = new Set(rows.map((r) => isoDay(new Date(r.bas)))).size;
+  $('stats').innerHTML =
+    `<div class="stat"><b>${rows.length}</b>randevu</div>` +
+    `<div class="stat"><b>${gun}</b>gün</div>` +
+    `<div class="stat"><b>${ogr}</b>öğretmen</div>` +
+    `<div class="stat ${noVeli ? 'warn' : ''}"><b>${noVeli}</b>veli adı boş</div>` +
+    (skipped ? `<div class="stat warn"><b>${skipped}</b>onaysız/hatalı satır atlandı</div>` : '');
+  const esc = (s) => String(s).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+  $('tbl').innerHTML =
+    '<tr><th>Tarih</th><th>Saat</th><th>Öğretmen</th><th>Öğrenci</th><th>Veli</th><th>Yer</th></tr>' +
+    rows.map((r) => {
+      const d = new Date(r.bas);
+      return `<tr class="${r.veli ? '' : 'noveli'}"><td>${trDay(d)} ${GUNLER[d.getDay()]}</td><td>${hm(d)}–${hm(new Date(r.bit))}</td>` +
+        `<td>${esc(r.ogretmen)}</td><td>${esc(r.ogrenci)}</td><td>${esc(r.veli || '—')}</td><td>${esc(r.yer)}</td></tr>`;
+    }).join('');
+  ['pdfGuv', 'pdfOgr', 'save'].forEach((id) => ($(id).disabled = !rows.length));
+}
+
+/* ---------- PDF ---------- */
+const COLOR = '#1f3a5f', WARN = '#fff1dc', HEAD = '#e8eef5';
+
+function header(title, rows) {
+  const left = [];
+  if (settings.logo) left.push({ image: settings.logo, fit: [46, 46], width: 50 });
+  left.push({
+    stack: [
+      { text: settings.okul || 'Okul adı (Ayarlar\'dan girin)', bold: true, fontSize: 13, color: COLOR },
+      { text: title, fontSize: 11, margin: [0, 2, 0, 0] },
+      { text: 'Tarih aralığı: ' + rangeText(rows), fontSize: 9, color: '#555', margin: [0, 2, 0, 0] },
+    ],
+    margin: [settings.logo ? 8 : 0, 2, 0, 0],
+  });
+  return [
+    { columns: left, columnGap: 0 },
+    { canvas: [{ type: 'line', x1: 0, y1: 6, x2: 2000, y2: 6, lineWidth: 1.2, lineColor: COLOR }], margin: [0, 0, 0, 10] },
+  ];
+}
+function footer(cur, total) {
+  const now = new Date();
+  return {
+    columns: [
+      { text: `Oluşturma: ${trDay(now)} ${hm(now)}  ·  Kaynak: okulrandevu.meb.gov.tr`, fontSize: 7, color: '#777' },
+      { text: `Sayfa ${cur} / ${total}`, alignment: 'right', fontSize: 7, color: '#777' },
+    ],
+    margin: [30, 8, 30, 0],
+  };
+}
+function byDay(rows) {
+  const m = new Map();
+  rows.forEach((r) => {
+    const k = isoDay(new Date(r.bas));
+    if (!m.has(k)) m.set(k, []);
+    m.get(k).push(r);
+  });
+  return m;
+}
+const tableLayout = {
+  hLineWidth: (i) => (i === 0 || i === 1 ? 0.8 : 0.4), vLineWidth: () => 0.4,
+  hLineColor: () => '#9aa8b8', vLineColor: () => '#c5ced8',
+  paddingTop: () => 4, paddingBottom: () => 4,
+};
+
+function guvenlikDoc(rows) {
+  const content = [];
+  const noVeli = rows.filter((r) => !r.veli).length;
+  content.push({
+    text: [
+      { text: `${rows.length} randevu`, bold: true }, '  ·  ',
+      `${new Set(rows.map((r) => r.ogretmen)).size} öğretmen`,
+      noVeli ? { text: `  ·  ${noVeli} randevuda veli adı belirtilmemiş (sarı) — gelen kişinin kimliğini öğrenci adıyla eşleştirin.`, color: '#8a4b00' } : '',
+    ], fontSize: 9, margin: [0, 0, 0, 8],
+  });
+  let first = true;
+  for (const [k, list] of byDay(rows)) {
+    const d = new Date(list[0].bas);
+    const body = [[
+      '#', 'Saat', 'Veli', 'Öğrenci', 'Öğretmen', 'Görüşme Yeri', 'Kimlik', 'Giriş', 'Çıkış',
+    ].map((t) => ({ text: t, bold: true, fillColor: HEAD, fontSize: 8.5 }))];
+    list.forEach((r, i) => {
+      const fill = r.veli ? null : WARN;
+      const yerFarkli = r.yer && norm(r.yer) !== 'GÖRÜŞME ODASI';
+      body.push([
+        { text: i + 1, fillColor: fill, color: '#666' },
+        { text: `${hm(new Date(r.bas))}–${hm(new Date(r.bit))}`, bold: true, fillColor: fill, noWrap: true },
+        { text: r.veli || '(belirtilmemiş)', italics: !r.veli, color: r.veli ? '#000' : '#8a4b00', fillColor: fill },
+        { text: r.ogrenci, fillColor: fill },
+        { text: r.ogretmen, fillColor: fill },
+        { text: r.yer, bold: yerFarkli, fillColor: fill },
+        { canvas: [{ type: 'rect', x: 9, y: 1, w: 9, h: 9, lineWidth: 0.8, lineColor: '#333' }], fillColor: fill },
+        { text: '', fillColor: fill }, { text: '', fillColor: fill },
+      ]);
+    });
+    content.push({
+      table: { widths: ['*'], body: [[{ text: `${trDay(d)}  ${GUNLER[d.getDay()]}     ${list.length} randevu`, bold: true, fontSize: 10.5, color: '#fff', fillColor: COLOR, margin: [4, 2, 0, 2] }]] },
+      layout: 'noBorders', margin: [0, first ? 0 : 14, 0, 0], headlineLevel: 1,
+    });
+    content.push({
+      table: { headerRows: 1, dontBreakRows: true, widths: [14, 54, '*', '*', '*', 80, 34, 40, 40], body },
+      layout: tableLayout, fontSize: 9,
+    });
+    first = false;
+  }
+  content.push({
+    columns: [
+      { text: 'Teslim eden (İdare): ______________________', fontSize: 9 },
+      { text: 'Teslim alan (Güvenlik): ______________________', fontSize: 9, alignment: 'right' },
+    ], margin: [0, 24, 0, 0], unbreakable: true,
+  });
+  return {
+    pageSize: 'A4', pageOrientation: 'landscape', pageMargins: [30, 30, 30, 34],
+    defaultStyle: { font: 'Roboto', fontSize: 9 },
+    content: [...header('Veli Görüşmeleri — Güvenlik Giriş Listesi', rows), ...content],
+    footer, pageBreakBefore: (node, following) => node.headlineLevel === 1 && following.length === 0,
+    info: { title: 'Veli Görüşmeleri - Güvenlik ' + rangeText(rows) },
+  };
+}
+
+function ogretmenDoc(rows) {
+  const groups = new Map();
+  rows.forEach((r) => {
+    if (!groups.has(r.ogretmen)) groups.set(r.ogretmen, []);
+    groups.get(r.ogretmen).push(r);
+  });
+  const names = [...groups.keys()].sort(trCmp);
+
+  // Fihrist: öğretmen → randevu sayısı (iki/üç sütun)
+  const idx = names.map((n) => ({
+    text: [{ text: n, linkToDestination: 'o-' + n }, { text: `  (${groups.get(n).length})`, color: '#777' }],
+    fontSize: 8.5, margin: [0, 1, 0, 1],
+  }));
+  const per = Math.ceil(idx.length / 3);
+  const content = [
+    { text: 'Öğretmen fihristi — adınıza tıklayarak bölümünüze gidebilirsiniz', fontSize: 9, bold: true, color: COLOR, margin: [0, 0, 0, 4] },
+    { columns: [0, 1, 2].map((c) => ({ stack: idx.slice(c * per, (c + 1) * per) })), margin: [0, 0, 0, 12] },
+  ];
+  for (const n of names) {
+    const list = groups.get(n);
+    const ders = [...new Set(list.map((r) => r.ders).filter(Boolean))].join(', ');
+    const body = [['Tarih', 'Saat', 'Öğrenci', 'Veli', 'Konu', 'Yer']
+      .map((t) => ({ text: t, bold: true, fillColor: HEAD, fontSize: 8.5 }))];
+    list.forEach((r) => {
+      const d = new Date(r.bas);
+      body.push([
+        { text: `${trDay(d)}\n${GUNLER[d.getDay()]}`, fontSize: 8.5 },
+        { text: `${hm(d)}–${hm(new Date(r.bit))}`, bold: true, noWrap: true },
+        r.ogrenci,
+        { text: r.veli || '—', color: r.veli ? '#000' : '#999' },
+        { text: r.konu, fontSize: 8.5 },
+        { text: r.yer, fontSize: 8.5 },
+      ]);
+    });
+    content.push({
+      unbreakable: list.length <= 12,
+      stack: [
+        {
+          table: { widths: ['*', 'auto'], body: [[
+            { text: n, bold: true, fontSize: 10.5, color: '#fff', fillColor: COLOR, margin: [4, 2, 0, 2], id: 'o-' + n },
+            { text: `${ders}   ·   ${list.length} randevu`, fontSize: 8.5, color: '#fff', fillColor: COLOR, alignment: 'right', margin: [0, 3, 4, 2] },
+          ]] },
+          layout: 'noBorders',
+        },
+        { table: { headerRows: 1, dontBreakRows: true, widths: [52, 54, '*', '*', 90, 70], body }, layout: tableLayout, fontSize: 9 },
+      ],
+      margin: [0, 0, 0, 12],
+    });
+  }
+  return {
+    pageSize: 'A4', pageMargins: [30, 30, 30, 34],
+    defaultStyle: { font: 'Roboto', fontSize: 9 },
+    content: [...header('Veli Görüşmeleri — Öğretmen Listesi', rows), ...content],
+    footer,
+    info: { title: 'Veli Görüşmeleri - Öğretmenler ' + rangeText(rows) },
+  };
+}
+
+function fileName(kind, rows) {
+  const a = new Date(rows[0].bas), b = new Date(rows[rows.length - 1].bas);
+  const f = (d) => `${pad(d.getDate())}.${pad(d.getMonth() + 1)}`;
+  return `Veli_Gorusme_${kind}_${f(a)}-${f(b)}.${b.getFullYear()}.pdf`;
+}
+
+async function makePdf(kind, rows) {
+  const def = kind === 'Guvenlik' ? guvenlikDoc(rows) : ogretmenDoc(rows);
+  const blob = await new Promise((res) => pdfMake.createPdf(def).getBlob(res));
+  const name = fileName(kind, rows);
+  const file = new File([blob], name, { type: 'application/pdf' });
+  // iPhone/iPad: paylaşım menüsü (WhatsApp, Mail, Dosyalar...). Masaüstü: indir.
+  const mobile = /iPhone|iPad|Android/i.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Mac/.test(navigator.userAgent));
+  if (mobile && navigator.canShare && navigator.canShare({ files: [file] })) {
+    try { await navigator.share({ files: [file], title: name }); return; } catch (e) { if (e.name === 'AbortError') return; }
+  }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
+
+/* ---------- Arşiv ---------- */
+async function saveArchive() {
+  const rows = filtered();
+  if (!rows.length) return;
+  const id = `${isoDay(new Date(rows[0].bas))}_${isoDay(new Date(rows[rows.length - 1].bas))}`;
+  await tx('arsiv', 'readwrite', (s) => s.put({ id, range: rangeText(rows), rows, source: sourceName, created: Date.now() }));
+  flash('msg', `Arşive kaydedildi: ${rangeText(rows)} (${rows.length} randevu). Aynı aralık tekrar kaydedilirse güncellenir.`);
+}
+async function renderArchive() {
+  const list = (await tx('arsiv', 'readonly', (s) => s.getAll())) || [];
+  list.sort((a, b) => b.id.localeCompare(a.id));
+  const el = $('archList');
+  if (!list.length) { el.textContent = 'Arşiv boş.'; return; }
+  el.innerHTML = '';
+  for (const it of list) {
+    const div = document.createElement('div');
+    div.className = 'arch';
+    div.innerHTML = `<div><b>${it.range}</b><br><span class="muted">${it.rows.length} randevu · kaydedildi ${trDay(new Date(it.created))}</span></div>`;
+    const btns = document.createElement('div');
+    btns.className = 'row';
+    const mk = (t, cls, fn) => { const b = document.createElement('button'); b.className = 'btn sm ' + cls; b.textContent = t; b.onclick = fn; btns.appendChild(b); };
+    mk('Güvenlik PDF', '', () => makePdf('Guvenlik', it.rows));
+    mk('Öğretmen PDF', '', () => makePdf('Ogretmen', it.rows));
+    mk('Sil', 'sec', async () => {
+      if (!confirm(it.range + ' arşivden silinsin mi?')) return;
+      await tx('arsiv', 'readwrite', (s) => s.delete(it.id)); renderArchive();
+    });
+    div.appendChild(btns);
+    el.appendChild(div);
+  }
+}
+
+/* ---------- Ayarlar ---------- */
+function applySettings() {
+  $('hTitle').textContent = settings.okul ? settings.okul + ' · Veli Randevu' : 'Veli Randevu Listesi';
+  $('sName').value = settings.okul || '';
+  ['hLogo', 'logoPrev'].forEach((id) => { $(id).classList.toggle('hidden', !settings.logo); if (settings.logo) $(id).src = settings.logo; });
+  $('logoDel').classList.toggle('hidden', !settings.logo);
+}
+function readLogo(file) {
+  return new Promise((res, rej) => {
+    const img = new Image();
+    img.onload = () => {
+      // pdfmake için PNG'ye çevir, en fazla 300px.
+      const s = Math.min(1, 300 / Math.max(img.width, img.height));
+      const c = document.createElement('canvas');
+      c.width = Math.round(img.width * s); c.height = Math.round(img.height * s);
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      res(c.toDataURL('image/png'));
+    };
+    img.onerror = () => rej(new Error('Logo okunamadı'));
+    img.src = URL.createObjectURL(file);
+  });
+}
+
+/* ---------- UI ---------- */
+function flash(id, text, err) {
+  const m = $(id); m.textContent = text; m.classList.toggle('err', !!err); m.style.display = 'block';
+}
+async function loadFile(f) {
+  try {
+    sourceName = f.name;
+    allRows = parseWorkbook(await f.arrayBuffer());
+    if (!allRows.length) throw new Error('Onaylı randevu bulunamadı.');
+    $('dFrom').value = isoDay(new Date(allRows[0].bas));
+    $('dTo').value = isoDay(new Date(allRows[allRows.length - 1].bas));
+    $('work').classList.remove('hidden');
+    flash('msg', `${f.name}: ${allRows.length} onaylı randevu okundu.`);
+    render();
+  } catch (e) {
+    $('work').classList.add('hidden');
+    flash('msg', 'Hata: ' + e.message, true);
+  }
+}
+
+document.querySelectorAll('nav button').forEach((b) => (b.onclick = () => {
+  document.querySelectorAll('nav button').forEach((x) => x.classList.toggle('on', x === b));
+  ['yeni', 'arsiv', 'ayar'].forEach((t) => $('tab-' + t).classList.toggle('hidden', t !== b.dataset.tab));
+  if (b.dataset.tab === 'arsiv') renderArchive();
+}));
+const drop = $('drop');
+drop.onclick = () => $('file').click();
+$('file').onchange = (e) => e.target.files[0] && loadFile(e.target.files[0]);
+drop.ondragover = (e) => { e.preventDefault(); drop.classList.add('over'); };
+drop.ondragleave = () => drop.classList.remove('over');
+drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove('over'); e.dataTransfer.files[0] && loadFile(e.dataTransfer.files[0]); };
+$('dFrom').onchange = $('dTo').onchange = render;
+$('fromToday').onclick = () => { $('dFrom').value = isoDay(new Date()); render(); };
+$('allDates').onclick = () => {
+  $('dFrom').value = isoDay(new Date(allRows[0].bas)); $('dTo').value = isoDay(new Date(allRows[allRows.length - 1].bas)); render();
+};
+$('pdfGuv').onclick = () => makePdf('Guvenlik', filtered());
+$('pdfOgr').onclick = () => makePdf('Ogretmen', filtered());
+$('save').onclick = saveArchive;
+
+let pendingLogo;
+$('sLogo').onchange = async (e) => {
+  if (!e.target.files[0]) return;
+  pendingLogo = await readLogo(e.target.files[0]);
+  $('logoPrev').src = pendingLogo; $('logoPrev').classList.remove('hidden');
+};
+$('logoDel').onclick = async () => { settings.logo = null; pendingLogo = undefined; await kvSet('settings', settings); applySettings(); };
+$('sSave').onclick = async () => {
+  settings.okul = $('sName').value.trim();
+  if (pendingLogo !== undefined) settings.logo = pendingLogo;
+  await kvSet('settings', settings); applySettings();
+  flash('sMsg', 'Ayarlar kaydedildi.');
+};
+
+(async () => {
+  settings = (await kvGet('settings')) || settings;
+  applySettings();
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
+  if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js');
+})();
